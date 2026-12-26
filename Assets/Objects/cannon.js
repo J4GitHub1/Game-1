@@ -355,17 +355,12 @@ class Cannon {
                 }
             }
 
-            // ROTATION TOWARD TARGET (only when loaded and not moving/reloading)
-            if (this.lockedTarget && !this.lockedTarget.isDying) {
-                if (this.isLoaded && !this.isReloading && !this.isMoving) {
-                    const dx = this.lockedTarget.x - this.x;
-                    const dy = this.lockedTarget.y - this.y;
-                    this.targetHeading = Math.atan2(dy, dx);
-                    this.isRotating = true;
-                } else if (this.isReloading) {
-                    // Reloading - stop rotation
-                    this.isRotating = false;
-                }
+            // ROTATION TOWARD TARGET (also while reloading, but not while moving)
+            if (this.lockedTarget && !this.lockedTarget.isDying && !this.isMoving) {
+                const dx = this.lockedTarget.x - this.x;
+                const dy = this.lockedTarget.y - this.y;
+                this.targetHeading = Math.atan2(dy, dx);
+                this.isRotating = true;
             }
 
             // === EXTERNAL MODIFIER UPDATES ===
@@ -495,15 +490,25 @@ class Cannon {
                 } else {
                     // Get direction
                     let dirX, dirY;
-                    const hasLOS = this.hasLineOfSightToPosition(this.targetX, this.targetY);
+                    const routeDirection = typeof followRoute === 'function' ? followRoute(this) : null;
+                    const hasStraightPath = !routeDirection && Entity.prototype.hasClearPath.call(this, this.targetX, this.targetY);
 
-                    if (hasLOS) {
+                    if (routeDirection) {
+                        dirX = routeDirection.dx;
+                        dirY = routeDirection.dy;
+                    } else if (hasStraightPath) {
                         dirX = (this.targetX - this.x) / distToTarget;
                         dirY = (this.targetY - this.y) / distToTarget;
                     } else if (this.flowField) {
                         const flowDir = this.flowField.getDirection(this.x, this.y);
-                        dirX = flowDir.dx;
-                        dirY = flowDir.dy;
+                        if (flowDir) {
+                            dirX = flowDir.dx;
+                            dirY = flowDir.dy;
+                        } else {
+                            // No route from this cell: head straight for the target
+                            dirX = (this.targetX - this.x) / distToTarget;
+                            dirY = (this.targetY - this.y) / distToTarget;
+                        }
                     } else {
                         dirX = (this.targetX - this.x) / distToTarget;
                         dirY = (this.targetY - this.y) / distToTarget;
@@ -553,8 +558,21 @@ class Cannon {
                                 while (this.heading >= 2 * Math.PI) this.heading -= 2 * Math.PI;
                             }
                         } else {
-                            this.velocity.x *= 0.5;
-                            this.velocity.y *= 0.5;
+                            // Blocked: slide along the wall, sideways first, else up or down
+                            const free = (x, y) => {
+                                const type = TerrainManager.getTerrainType(x, y);
+                                return type !== 'wall' && type !== 'water';
+                            };
+                            if (Math.abs(newX - this.x) > 0.01 && free(newX, this.y)) {
+                                this.x = newX;
+                                this.velocity.y *= 0.5;
+                            } else if (Math.abs(newY - this.y) > 0.01 && free(this.x, newY)) {
+                                this.y = newY;
+                                this.velocity.x *= 0.5;
+                            } else {
+                                this.velocity.x *= 0.5;
+                                this.velocity.y *= 0.5;
+                            }
                         }
                     } else {
                         this.x = newX;
@@ -645,6 +663,7 @@ class Cannon {
             entity.stance = 'none'; // Crew members always have 'none' stance
             entity.lockedTarget = null; // Clear any locked target
             entity.hasManualTarget = false;
+            entity.lockFromHit = null;
             this.crewIds.push(entity.id);
             console.log(`Entity ${entity.id} recruited as crew for cannon ${this.id}`);
         }
@@ -783,6 +802,7 @@ class Cannon {
         if (enemies.length === 0) return null;
 
         const enemiesInFOV = [];
+        const enemiesOutsideFOV = []; // The crew looks all round, so the cannon can turn to these
 
         for (const enemy of enemies) {
             const dx = enemy.x - this.x;
@@ -796,14 +816,15 @@ class Cannon {
             while (angleDiff > Math.PI) angleDiff -= 2 * Math.PI;
             while (angleDiff < -Math.PI) angleDiff += 2 * Math.PI;
 
-            if (Math.abs(angleDiff) <= this.viewAngle / 2) {
-                if (this.hasLineOfSightToPosition(enemy.x, enemy.y)) {
-                    enemiesInFOV.push({ entity: enemy, distance: distance });
-                }
+            if (this.hasLineOfSightToPosition(enemy.x, enemy.y)) {
+                const inFOV = Math.abs(angleDiff) <= this.viewAngle / 2;
+                (inFOV ? enemiesInFOV : enemiesOutsideFOV).push({ entity: enemy, distance: distance });
             }
         }
 
-        return enemiesInFOV.length > 0 ? enemiesInFOV : null;
+        // Enemies in front come first; turn to others only when the front is clear
+        if (enemiesInFOV.length > 0) return enemiesInFOV;
+        return enemiesOutsideFOV.length > 0 ? enemiesOutsideFOV : null;
     }
 
     canFire() {
@@ -848,7 +869,7 @@ class Cannon {
             const myElevation = TerrainManager.getHeightAt(this.x, this.y);
             const targetElevation = TerrainManager.getHeightAt(this.lockedTarget.x, this.lockedTarget.y);
             const elevationDiff = myElevation - targetElevation;
-            const elevationModifier = 1.0 + (elevationDiff * 0.015);
+            const elevationModifier = 1.0 - (elevationDiff * ELEVATION_CONE_PER_METRE); // Downhill = tighter cone
             shotConeAngle *= elevationModifier;
         }
 
@@ -951,8 +972,11 @@ class Cannon {
             for (const crewId of this.crewIds) {
                 const crewEntity = entityManager.getEntity(crewId);
                 if (crewEntity && !crewEntity.isDying) {
-                    crewEntity.x += offsetX;
-                    crewEntity.y += offsetY;
+                    // A man with no room behind him stays where he is
+                    if (!isPushBlocked(crewEntity.x + offsetX, crewEntity.y + offsetY)) {
+                        crewEntity.x += offsetX;
+                        crewEntity.y += offsetY;
+                    }
                 }
             }
         }
@@ -1412,6 +1436,12 @@ class CannonManager {
             // If cannon is being removed, clear its crew
             if (!keepCannon && cannon.crewIds.length > 0) {
                 this.clearCrewOnCannonRemoval(cannon);
+            }
+
+            // Close the info panel of a destroyed cannon
+            if (!keepCannon && this.selectedCannon === cannon) {
+                this.deselectCannon();
+                if (typeof updateUnitInfo === 'function') updateUnitInfo();
             }
 
             return keepCannon;

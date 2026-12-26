@@ -705,3 +705,133 @@ input[type="text"] {
     accent-color: #ff6b6b;
     cursor: pointer;
 }
+
+/* Resources ledger (under the group tabs) - positioned by gold-ledger.js */
+.resource-ledger {
+    position: fixed;
+    left: 10px;
+    display: flex;
+    gap: 12px;
+    z-index: 998;
+    transform-origin: top left;
+    font-family: Arial, sans-serif;
+}
+
+.resource-entry {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 12px;
+    background-color: rgba(20, 20, 20, 0.95);
+    border: 1px solid rgba(255, 255, 255, 0.3);
+    border-radius: 5px;
+    color: white;
+    font-size: 14px;
+    user-select: none;
+    cursor: default;
+}
+
+.resource-icon {
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+}
+
+.resource-gold .resource-icon {
+    background-color: gold;
+    border: 1px solid #a67c00;
+}
+
+.resource-value {
+    font-variant-numeric: tabular-nums;
+}
+
+.resource-tooltip {
+    position: absolute;
+    top: 50%;
+    left: calc(100% + 6px);
+    transform: translateY(-50%);
+    display: none;
+    padding: 5px 10px;
+    background-color: rgba(0, 0, 0, 0.9);
+    border: 1px solid rgba(255, 255, 255, 0.3);
+    border-radius: 4px;
+    font-size: 12px;
+    white-space: nowrap;
+}
+
+.resource-entry:hover .resource-tooltip {
+    display: block;
+}
+
+/* ===== TIME CONTROLS ===== */
+
+.time-bar {
+    position: fixed;
+    z-index: 1000;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    height: 36px;
+    box-sizing: border-box;
+    padding: 4px 6px;
+    background-color: rgba(0, 0, 0, 0.8);
+    border: 1px solid rgba(255, 255, 255, 0.3);
+    border-radius: 4px;
+    white-space: nowrap;
+    user-select: none;
+}
+
+.time-btn {
+    height: 26px;
+    min-width: 36px;
+    padding: 0 8px;
+    color: white;
+    font-size: 13px;
+    background-color: rgba(60, 60, 60, 0.9);
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    border-radius: 3px;
+    cursor: pointer;
+}
+
+.time-pause {
+    min-width: 56px;
+}
+
+.time-btn:hover {
+    background-color: rgba(100, 100, 100, 0.9);
+}
+
+.time-btn.active {
+    background-color: rgb(200, 150, 30);
+    border-color: rgb(255, 215, 90);
+    color: black;
+}
+
+.time-status {
+    color: rgb(255, 215, 90);
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+}
+
+.time-status:not(:empty) {
+    padding: 0 4px;
+}
+
+.time-status.paused {
+    font-weight: bold;
+    letter-spacing: 2px;
+}
+
+.pause-frame {
+    position: fixed;
+    inset: 0;
+    z-index: 997;                /* below the panels */
+    border: 3px solid rgb(255, 215, 90);
+    pointer-events: none;        /* every click goes through to the game */
+}
+
+.pause-frame.hidden {
+    display: none;
+}

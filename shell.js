@@ -198,9 +198,10 @@ class Shell {
                     const pX = p.x - camera.x;
                     const pY = p.y - camera.y;
 
-                    // Add slight random offset for flickering effect
-                    const flickerX = (Math.random() - 0.5) * 2;
-                    const flickerY = (Math.random() - 0.5) * 2;
+                    // Slight wobble for a flickering effect. Worked out from how far the
+                    // shell has flown, because drawing must not use random numbers.
+                    const flickerX = Math.sin(this.distanceTraveled * 0.3 + i * 2.1);
+                    const flickerY = Math.cos(this.distanceTraveled * 0.37 + i * 1.7);
 
                     // Outer glow (red/orange)
                     const outerOpacity = (1 - progress * 0.7) * 0.4;

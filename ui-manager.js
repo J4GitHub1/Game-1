@@ -304,6 +304,9 @@ const UI_CONFIG = {
     // Top edge (full width)
     groupTabsContainer: { anchor: AnchorType.TOP_LEFT, x: 0, y: 0, fullWidth: true, scaleHeight: true, baseHeight: 40 },
 
+    // Time controls, left of the god menu button
+    timeBar: { anchor: AnchorType.BOTTOM_RIGHT, x: 80, y: 27 },
+
     // Top-left (no scaling)
     fpsCounter: { anchor: AnchorType.TOP_LEFT, x: 10, y: 50, scaleElement: false, scalePosition: false }
 };

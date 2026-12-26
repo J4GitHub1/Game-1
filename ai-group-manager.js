@@ -9,6 +9,8 @@ class RedGroupStats {
         this.totalMaxHP = 0;
         this.totalDPS = 0;
         this.avgMovementSpeed = 0;
+        this.avgRange = 0;          // weapon range of the men
+        this.combatStrength = 0;    // one estimate for both sides (ai-tactics.js)
 
         // Position data
         this.avgX = 0;
@@ -83,6 +85,8 @@ class AIGroupManager {
         let totalMaxHP = 0;
         let totalDPS = 0;
         let totalSpeed = 0;
+        let totalRange = 0;
+        let strength = 0;
         let sumX = 0;
         let sumY = 0;
 
@@ -92,6 +96,8 @@ class AIGroupManager {
             totalMaxHP += entity.maxHealth;
             totalDPS += entity.damagePerSecond;
             totalSpeed += entity.movement_speed;
+            totalRange += entity.weaponRange;
+            strength += soldierStrength(entity);
             sumX += entity.x;
             sumY += entity.y;
         }
@@ -101,6 +107,7 @@ class AIGroupManager {
         stats.totalMaxHP = totalMaxHP;
         stats.totalDPS = totalDPS;
         stats.avgMovementSpeed = totalSpeed / aliveEntities.length;
+        stats.avgRange = totalRange / aliveEntities.length;
         stats.avgX = sumX / aliveEntities.length;
         stats.avgY = sumY / aliveEntities.length;
 
@@ -128,9 +135,11 @@ class AIGroupManager {
             const cannon = cannonManager.cannons.find(c => c.id === group.linkedCannonId);
             if (cannon && !cannon.isDying) {
                 stats.linkedCannonIds.push(cannon.id);
+                strength += cannonStrength(cannon);
             }
         }
 
+        stats.combatStrength = strength;
         stats.lastUpdated = performance.now();
     }
 

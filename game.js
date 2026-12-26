@@ -178,6 +178,13 @@ let rightClickHoldX = 0;
 let rightClickHoldY = 0;
 let isHoldingRightClick = false;
 
+// Two quick right-clicks in the same spot order a charge
+let rightPress = null;      // the right press now being held, if it can give orders
+let lastQuickClick = null;  // the previous press, if it was a quick one
+function rememberRightPress(e, x, y) {
+    rightPress = { time: performance.now(), screenX: e.clientX, screenY: e.clientY, x, y };
+}
+
 // Formation rotation/scaling
 let isRotatingFormation = false;
 let isScalingFormation = false;
@@ -892,7 +899,7 @@ function drawWindArrow() {
     
     // Position: Bottom left, below unit info window
     const arrowX = 40;
-    const arrowY = canvas.height - 40;
+    const arrowY = canvas.height / canvasDPR - 40;
     
     // Only draw if wind speed > 0
     if (windSpeed > 0) {
@@ -1055,9 +1062,67 @@ function drawCannonMoveIndicator() {
     ctx.fill();
 }
 
+// Adds up the time spent since t0 under a name in the slow-frame timing log
+function addTiming(timings, name, t0) {
+    timings[name] = (timings[name] || 0) + (performance.now() - t0);
+}
+
+// One battle step: everything that changes the battle, in a fixed order.
+// Runs not at all while paused and several times per picture in fast forward.
+function battleStep(deltaTime, timings) {
+    let t0;
+
+    gameClock.advance(deltaTime);
+
+    // Update entities
+    t0 = performance.now();
+    entityManager.updateAll(deltaTime);
+    entityManager.updateCorpses(deltaTime);
+    fireManager.updateBurnMarks(deltaTime);
+    leaderHaloManager.updateAll(deltaTime, entityManager.getAllEntities()); // Update leader halos with entity list
+    heatmapManager.updateAll(deltaTime, entityManager.entities, cannonManager.cannons, captureObjectiveManager.objectives); // Update heatmap territorial control
+    aiGroupManager.updateAll(deltaTime, entityManager, cannonManager, heatmapManager); // Update AI group manager stats
+    aiJobsManager.updateAll(deltaTime, entityManager.entities, cannonManager.cannons, captureObjectiveManager.objectives); // Update AI jobs system
+    aiAssignmentCoordinator.updateAll(deltaTime, entityManager); // Update AI assignment coordinator (rally & muster system)
+    addTiming(timings, 'Entities update', t0);
+
+    // Update fire
+    t0 = performance.now();
+    fireManager.updateAll(deltaTime, windDirection, windSpeed);
+    addTiming(timings, 'Fire update', t0);
+
+    // Update smoke
+    t0 = performance.now();
+    smokeManager.updateAll(deltaTime, MAP_WIDTH, MAP_HEIGHT);
+    addTiming(timings, 'Smoke update', t0);
+
+    // Update explosions
+    t0 = performance.now();
+    explosionManager.updateAll(deltaTime, entityManager.getAllEntities(), fireManager);
+    addTiming(timings, 'Explosion update', t0);
+
+    // Update shells
+    shellManager.updateAll(deltaTime, entityManager.getAllEntities());
+
+    // Update capture objectives
+    captureObjectiveManager.updateAll(deltaTime, entityManager.getAllEntities());
+
+    // Pay out resource income
+    resourceLedger.update(deltaTime);
+
+    // Update cannons
+    cannonManager.updateAll(deltaTime, entityManager.getAllEntities());
+
+    // Update soundwaves
+    soundwaveManager.updateAll(deltaTime, entityManager.getAllEntities(), cannonManager.cannons);
+}
+
 function gameLoop() {
     const currentTime = performance.now();
-    const deltaTime = (currentTime - lastTime) / 1000;
+    // Real time since the last picture. Capped, so that a hidden tab or an open
+    // alert doesn't turn into one giant jump. Remembered while paused too.
+    const realFrameTime = (currentTime - lastTime) / 1000;
+    const frameTime = Math.min(realFrameTime, TIME_SETTINGS.maxFrameTime);
     lastTime = currentTime;
 
     // PERFORMANCE TIMING - DECLARE AT TOP
@@ -1081,6 +1146,7 @@ function gameLoop() {
         }
     }
 
+    // ===== A. SCREEN AND INPUT: once per picture, on real time, also while paused =====
     // Handle keyboard movement - disable if Ctrl is held for formation movement
     t0 = performance.now();
     if (!keys['Control']) {
@@ -1100,22 +1166,9 @@ function gameLoop() {
     t1 = performance.now();
     timings['Camera'] = (t1 - t0).toFixed(2) + 'ms';
     
-    // Update entities
-    t0 = performance.now();
-    entityManager.updateAll(deltaTime);
-    entityManager.updateCorpses(deltaTime);
-    fireManager.updateBurnMarks(deltaTime);
-    leaderHaloManager.updateAll(deltaTime, entityManager.getAllEntities()); // Update leader halos with entity list
-    heatmapManager.updateAll(deltaTime, entityManager.entities, cannonManager.cannons, captureObjectiveManager.objectives); // Update heatmap territorial control
-    aiGroupManager.updateAll(deltaTime, entityManager, cannonManager, heatmapManager); // Update AI group manager stats
-    aiJobsManager.updateAll(deltaTime, entityManager.entities, cannonManager.cannons, captureObjectiveManager.objectives); // Update AI jobs system
-    aiAssignmentCoordinator.updateAll(deltaTime, entityManager); // Update AI assignment coordinator (rally & muster system)
-    t1 = performance.now();
-    timings['Entities update'] = (t1 - t0).toFixed(2) + 'ms';
-
     // Update group tabs once per second
     t0 = performance.now();
-    groupTabsUpdateTimer += deltaTime;
+    groupTabsUpdateTimer += frameTime;
     if (groupTabsUpdateTimer >= groupTabsUpdateInterval) {
         updateGroupTabs();
         groupTabsUpdateTimer = 0;
@@ -1140,37 +1193,14 @@ function gameLoop() {
         cannonMoveIsValid = validateCannonArrowMovement();
     }
 
-    // Update fire
-    t0 = performance.now();
-    fireManager.updateAll(deltaTime, windDirection, windSpeed);
-    t1 = performance.now();
-    timings['Fire update'] = (t1 - t0).toFixed(2) + 'ms';
+    // Resource display
+    resourceLedger.updateDisplay(frameTime);
 
-    // Update smoke
-    t0 = performance.now();
-    smokeManager.updateAll(deltaTime, MAP_WIDTH, MAP_HEIGHT);
-    t1 = performance.now();
-    timings['Smoke update'] = (t1 - t0).toFixed(2) + 'ms';
+    // ===== B. BATTLE: no steps while paused, several per picture in fast forward =====
+    const battleTime = timeControls.runBattle(frameTime, step => battleStep(step, timings));
+    timeControls.measure(realFrameTime, battleTime);
 
-    // Update explosions
-    t0 = performance.now();
-    explosionManager.updateAll(deltaTime, entityManager.getAllEntities(), fireManager);
-
-    t1 = performance.now();
-    timings['Explosion update'] = (t1 - t0).toFixed(2) + 'ms';
-
-    // Update shells
-    shellManager.updateAll(deltaTime, entityManager.getAllEntities());
-
-    // Update capture objectives
-    captureObjectiveManager.updateAll(deltaTime, entityManager.getAllEntities());
-
-    // Update cannons
-    cannonManager.updateAll(deltaTime, entityManager.getAllEntities());
-
-    // Update soundwaves
-    soundwaveManager.updateAll(deltaTime, entityManager.getAllEntities(), cannonManager.cannons);
-
+    // ===== C. DRAWING: once per picture =====
     // DRAWING PHASE
     t0 = performance.now();
     drawBackground();
@@ -1451,6 +1481,7 @@ function gameLoop() {
 
     // Draw UI elements
     t0 = performance.now();
+    entityManager.drawChargeShouts(ctx, camera);
     entityManager.drawFormationPreview(ctx, camera);
     drawSelectionBox();
     drawPlaceholder();
@@ -1464,12 +1495,13 @@ function gameLoop() {
     if (currentFPS < 50) {
         console.log('=== PERFORMANCE BREAKDOWN ===');
         for (const [key, value] of Object.entries(timings)) {
-            console.log(`${key}: ${value}`);
+            console.log(`${key}: ${typeof value === 'number' ? value.toFixed(2) + 'ms' : value}`);
         }
         console.log('=============================');
     }
     
-    if (entityManager.selectedEntities.length === 1) {
+    // Keep the info panel live for a single unit or a selected cannon
+    if (cannonManager.getSelectedCannon() || entityManager.selectedEntities.length === 1) {
         updateUnitInfo();  // CHECK
     }
     
@@ -1482,6 +1514,8 @@ console.log('Game launched! Map size: ' + MAP_WIDTH + 'x' + MAP_HEIGHT);
 // ===== KEYBOARD HANDLERS =====
 
 window.addEventListener('keydown', (e) => {
+    // A name or number being typed is not a command to the game
+    if (isTypingTarget(e.target)) return;
     keys[e.key] = true;
     
     if (e.key === 'Shift' && isSelecting) {
@@ -1842,10 +1876,13 @@ canvas.addEventListener('contextmenu', (e) => {
 });
 
 canvas.addEventListener('mousedown', (e) => {
+    if (e.button === 0) lastQuickClick = null;
+
     if (e.button === 2) {
 
         const worldX = e.clientX + camera.x;
         const worldY = e.clientY + camera.y;
+        rightPress = null;
         
         // GOD MENU SPAWN MODE
         if (godMenuSelectedItem) {
@@ -1939,9 +1976,14 @@ canvas.addEventListener('mousedown', (e) => {
             rightClickHoldX = worldX;
             rightClickHoldY = worldY;
             isHoldingRightClick = true;
+            rememberRightPress(e, worldX, worldY);
             
             e.preventDefault();
 
+        } else if ((spawnMode && spawnEquipment || enemySpawnMode && enemySpawnEquipment) &&
+                   isPushBlocked(worldX, worldY)) {
+            // As with fire: nobody is placed on a wall or water. Click again elsewhere.
+            console.log('Cannot spawn troops on wall or water');
         } else if (spawnMode && spawnEquipment) {
             spawnMultipleEntities(worldX, worldY, spawnEquipment, spawnTroopCount);
             spawnMode = false;
@@ -1957,6 +1999,8 @@ canvas.addEventListener('mousedown', (e) => {
             enemySpawnGroupName = '';
             canvas.style.cursor = 'crosshair';
         } else {
+            rememberRightPress(e, worldX, worldY);
+
             // Check if cannon is selected FIRST (cannon takes priority over crew selection)
             const selectedCannon = cannonManager.getSelectedCannon(); //ASK CLAUDE
             if (selectedCannon && !selectedCannon.isDying) {
@@ -2111,6 +2155,21 @@ window.addEventListener('mouseup', (e) => {
             isHoldingRightClick = false;
             rightClickHoldStart = null;
             canvas.style.cursor = 'crosshair';
+        }
+
+        const press = rightPress;
+        rightPress = null;
+        if (press) {
+            if (performance.now() - press.time >= 500) {
+                lastQuickClick = null; // A held button is a normal move order
+            } else if (lastQuickClick && press.time - lastQuickClick.time <= 500 &&
+                       Math.hypot(press.screenX - lastQuickClick.screenX,
+                                  press.screenY - lastQuickClick.screenY) <= 10) {
+                lastQuickClick = null;
+                entityManager.chargeSelectedEntities(press.x, press.y);
+            } else {
+                lastQuickClick = press;
+            }
         }
         return;
     }
@@ -2646,6 +2705,40 @@ function updateFormationBrowserVisibility() {
     formationBrowser.classList.add('hidden');
 }
 
+// Where to stand a squad placed at (centerX, centerY): the usual square block. A man whose
+// place is in a wall or water, or cut off from the clicked point by one, is moved to the
+// nearest open spot that is not.
+function spawnSpots(centerX, centerY, count) {
+    const totalSpacing = 14;
+    const cols = Math.ceil(Math.sqrt(count));
+    const rows = Math.ceil(count / cols);
+    const startX = centerX - (cols - 1) * totalSpacing / 2;
+    const startY = centerY - (rows - 1) * totalSpacing / 2;
+    const open = (x, y) => Entity.prototype.hasClearPath.call({ x: centerX, y: centerY }, x, y);
+    const slots = [];
+    for (let i = 0; i < count; i++) {
+        slots.push({ x: startX + (i % cols) * totalSpacing, y: startY + Math.floor(i / cols) * totalSpacing });
+    }
+    const placed = slots.filter(p => open(p.x, p.y));
+    const free = p => placed.every(q => Math.hypot(p.x - q.x, p.y - q.y) >= 8);
+
+    return slots.map(slot => {
+        if (placed.includes(slot)) return slot;
+        for (let radius = 8; radius <= 400; radius += 8) {
+            const steps = Math.ceil(radius * 2 * Math.PI / 8);
+            for (let k = 0; k < steps; k++) {
+                const a = k / steps * 2 * Math.PI;
+                const p = { x: slot.x + Math.cos(a) * radius, y: slot.y + Math.sin(a) * radius };
+                if (open(p.x, p.y) && free(p)) {
+                    placed.push(p);
+                    return p;
+                }
+            }
+        }
+        return { x: centerX, y: centerY };
+    });
+}
+
 function spawnMultipleEntities(centerX, centerY, equipment, count) {
     if (count === 1) {
         const entity = entityManager.addEntity(centerX, centerY, equipment);
@@ -2666,90 +2759,54 @@ function spawnMultipleEntities(centerX, centerY, equipment, count) {
         }
         return;
     }
-    const spacing = 8;
-    const entityRadius = 3;
-    const totalSpacing = spacing + entityRadius * 2;
-    
-    const cols = Math.ceil(Math.sqrt(count));
-    const rows = Math.ceil(count / cols);
-    
-    const gridWidth = (cols - 1) * totalSpacing;
-    const gridHeight = (rows - 1) * totalSpacing;
-    
-    const startX = centerX - gridWidth / 2;
-    const startY = centerY - gridHeight / 2;
-    
     let spawnedCount = 0;
     
-    for (let row = 0; row < rows && spawnedCount < count; row++) {
-        for (let col = 0; col < cols && spawnedCount < count; col++) {
-            const x = startX + col * totalSpacing;
-            const y = startY + row * totalSpacing;
+    for (const { x, y } of spawnSpots(centerX, centerY, count)) {
+        const entity = entityManager.addEntity(x, y, equipment);
+        
+        // Apply attributes if spawn mode is active
+        if (window.spawnAttributes) {
+            entity.mounted = window.spawnAttributes.mounted;
+            entity.leader = window.spawnAttributes.leader;
+            entity.item = window.spawnAttributes.item;
+            entity.updateVisualProperties();
             
-            const entity = entityManager.addEntity(x, y, equipment);
-            
-            // Apply attributes if spawn mode is active
-            if (window.spawnAttributes) {
-                entity.mounted = window.spawnAttributes.mounted;
-                entity.leader = window.spawnAttributes.leader;
-                entity.item = window.spawnAttributes.item;
-                entity.updateVisualProperties();
-                
-                // Create halo if leader
-                if (entity.leader) {
-                    leaderHaloManager.addHalo(entity);
-                }
-                
-                console.log(`Spawned unit ${entity.id} - mounted: ${entity.mounted}, leader: ${entity.leader}, speed: ${entity.movement_speed.toFixed(1)}`);
+            // Create halo if leader
+            if (entity.leader) {
+                leaderHaloManager.addHalo(entity);
             }
             
-            spawnedCount++;
+            console.log(`Spawned unit ${entity.id} - mounted: ${entity.mounted}, leader: ${entity.leader}, speed: ${entity.movement_speed.toFixed(1)}`);
         }
+        
+        spawnedCount++;
     }
     
     console.log(`Spawned ${spawnedCount} entities at (${centerX}, ${centerY})`);
 }
 
 function spawnEnemyGroup(centerX, centerY, equipment, count, groupName) {
-    const spacing = 8;
-    const entityRadius = 3;
-    const totalSpacing = spacing + entityRadius * 2;
-    
-    const cols = Math.ceil(Math.sqrt(count));
-    const rows = Math.ceil(count / cols);
-    
-    const gridWidth = (cols - 1) * totalSpacing;
-    const gridHeight = (rows - 1) * totalSpacing;
-    
-    const startX = centerX - gridWidth / 2;
-    const startY = centerY - gridHeight / 2;
-    
     const spawnedEntities = [];
     let spawnedCount = 0;
     
-    for (let row = 0; row < rows && spawnedCount < count; row++) {
-        for (let col = 0; col < cols && spawnedCount < count; col++) {
-            const x = startX + col * totalSpacing;
-            const y = startY + row * totalSpacing;
+    for (const { x, y } of spawnSpots(centerX, centerY, count)) {
+        // Spawn with 'red' faction
+        const entity = entityManager.addEntity(x, y, equipment, 'red');
+        
+        // Make middle unit a leader (floored index, 0-based)
+        const leaderIndex = Math.floor(count / 2);
+        if (spawnedCount === leaderIndex) {
+            entity.leader = true;
+            entity.updateVisualProperties();
             
-            // Spawn with 'red' faction
-            const entity = entityManager.addEntity(x, y, equipment, 'red');
+            // Create halo for enemy leader
+            leaderHaloManager.addHalo(entity);
             
-            // Make middle unit a leader (floored index, 0-based)
-            const leaderIndex = Math.floor(count / 2);
-            if (spawnedCount === leaderIndex) {
-                entity.leader = true;
-                entity.updateVisualProperties();
-                
-                // Create halo for enemy leader
-                leaderHaloManager.addHalo(entity);
-                
-                console.log(`Enemy unit ${entity.id} is now a leader (${spawnedCount + 1} of ${count})`);
-            }
-            
-            spawnedEntities.push(entity);
-            spawnedCount++;
+            console.log(`Enemy unit ${entity.id} is now a leader (${spawnedCount + 1} of ${count})`);
         }
+        
+        spawnedEntities.push(entity);
+        spawnedCount++;
     }
     
     // Create enemy group if 2+ units spawned
@@ -2778,7 +2835,9 @@ const importMapBtn = document.getElementById('importMapBtn');
 const fileInput = document.getElementById('fileInput');
 
 restartBtn.addEventListener('click', () => {
-    console.log('Restart clicked - no function yet!');
+    // Reload the page: nothing is saved between loads, so everything returns to default.
+    // replace() instead of reload(), so the browser does not restore old form values.
+    window.location.replace(window.location.pathname + window.location.search);
 });
 
 importMapBtn.addEventListener('click', () => {

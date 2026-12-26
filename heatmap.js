@@ -597,7 +597,7 @@ class Heatmap {
     recordExplosion(x, y) {
         const tile = this.getTileAtWorldPos(x, y);
         if (tile) {
-            tile.recordExplosion(performance.now() / 1000);
+            tile.recordExplosion(gameClock.time);
         }
     }
 
@@ -646,6 +646,15 @@ class Heatmap {
                     tile.updateFaction(allEntities);
                     tile.updateScore(allEntities, allCannons, allObjectives, getNeighborsFn);
                     updatedThisCycle.add(`${x},${y}`);
+                }
+            }
+        }
+
+        // Tiles with nothing left on them lose their old score
+        for (let y = 0; y < this.gridSize; y++) {
+            for (let x = 0; x < this.gridSize; x++) {
+                if (!updatedThisCycle.has(`${x},${y}`)) {
+                    this.tiles[y][x].score = 0;
                 }
             }
         }

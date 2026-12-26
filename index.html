@@ -4,13 +4,23 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Pathfinding Game</title>
-    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="style.css?v=20261226">
 </head>
 <body>
     <canvas id="gameCanvas"></canvas>
 
     <!-- Group Tabs Container -->
 <div id="groupTabsContainer" class="group-tabs-container"></div>
+
+<!-- Time controls: pause and speed -->
+<div id="timeBar" class="time-bar">
+    <button id="timePauseBtn" class="time-btn time-pause" title="Pause or resume (Space)">Pause</button>
+    <button class="time-btn time-speed" data-speed="1" title="Normal speed (+ and - change speed)">1×</button>
+    <button class="time-btn time-speed" data-speed="2" title="Double speed (+ and - change speed)">2×</button>
+    <button class="time-btn time-speed" data-speed="4" title="Four times speed (+ and - change speed)">4×</button>
+    <span id="timeStatus" class="time-status"></span>
+</div>
+<div id="pauseFrame" class="pause-frame hidden"></div>
 
 <!-- Formation Browser (appears when group selected) -->
 <div id="formationBrowser" class="formation-browser hidden">
@@ -455,24 +465,28 @@
     <!-- Hidden file input -->
     <input type="file" id="fileInput" accept="image/jpeg,image/jpg" style="display: none;">
 
-    <script src="equipment-loader.js"></script>
-    <script src="flowfield.js"></script>
-    <script src="fire.js"></script>
-    <script src="smoke.js"></script>
-    <script src="explosion.js"></script>
-    <script src="shell.js"></script>
-    <script src="capture-objective.js"></script>
-    <script src="leader_halo.js"></script>
-    <script src="heatmap.js"></script>
-    <script src="ai-group-manager.js"></script>
-    <script src="ai-jobs.js"></script>
-    <script src="ai-coordinator.js"></script>
-    <script src="entities.js"></script>
-    <script src="formations.js"></script>
-    <script src="ui-manager.js"></script>
-    <script src="game.js"></script>
-    <script src="soundwave.js"></script>
-    <script src="Assets/Objects/cannon.js"></script>
+    <script src="time-controls.js?v=20261226"></script>
+    <script src="equipment-loader.js?v=20261226"></script>
+    <script src="flowfield.js?v=20261226"></script>
+    <script src="fire.js?v=20261226"></script>
+    <script src="smoke.js?v=20261226"></script>
+    <script src="explosion.js?v=20261226"></script>
+    <script src="shell.js?v=20261226"></script>
+    <script src="capture-objective.js?v=20261226"></script>
+    <script src="leader_halo.js?v=20261226"></script>
+    <script src="heatmap.js?v=20261226"></script>
+    <script src="ai-tactics.js?v=20261226"></script>
+    <script src="ai-manoeuvre.js?v=20261226"></script>
+    <script src="ai-group-manager.js?v=20261226"></script>
+    <script src="ai-jobs.js?v=20261226"></script>
+    <script src="ai-coordinator.js?v=20261226"></script>
+    <script src="entities.js?v=20261226"></script>
+    <script src="formations.js?v=20261226"></script>
+    <script src="ui-manager.js?v=20261226"></script>
+    <script src="gold-ledger.js?v=20261226"></script>
+    <script src="game.js?v=20261226"></script>
+    <script src="soundwave.js?v=20261226"></script>
+    <script src="Assets/Objects/cannon.js?v=20261226"></script>
 
     <!-- FPS Counter -->
     <div id="fpsCounter" style="position: fixed; top: 50px; left: 10px; color: white; font-family: monospace; font-size: 14px; background: rgba(0,0,0,0.7); padding: 5px 10px; border-radius: 4px; z-index: 2000;">

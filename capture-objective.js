@@ -35,10 +35,13 @@ class CaptureObjective {
         this.captureProgress = 0.0;  // -1.0 (red) to +1.0 (blue), 0 = neutral
         this.isCaptureInProgress = false;
         this.capturingFaction = null;
+        this.progressDecayFactor = 0.5;  // Unattended progress drifts back at this share of capture speed
 
         // Visual properties
         this.iconSize = 10;
         this.collisionRadius = 12;  // Small hitbox for repulsion
+        this.standingIconMargin = 2;   // Standing points keep this far outside the push zone
+        this.standingOuterMargin = 4;  // ...and this far inside the capture radius
 
         // Success animation
         this.successAnimationActive = false;
@@ -58,6 +61,17 @@ class CaptureObjective {
         this.repulsionMaxRadius = 450;
         this.repulsionExpansionTime = 2.0; // 2 seconds to full expansion
         this.repulsionHitUnits = new Set(); // Track units already hit by current wave
+
+        // Calls that can't succeed (see updateCallState)
+        this.calledCount = 0;          // Units on duty for this objective
+        this.isShortOfUnits = false;   // All holding, too few, nobody left to make up the number
+        this.shortTimer = 0;
+        this.shortTimeLimit = 10.0;    // Give up after being short this long
+        this.allHoldingTimer = 0;
+        this.holdTimeLimit = 60.0;     // Give up after holding this long without a capture
+        this.quietTimer = 0;
+        this.quietDuration = 15.0;     // No new calls for this long after giving up
+        this.rivalRange = 900;         // Short objectives this close give up one at a time
 
         console.log(`CaptureObjective ${this.id} created: "${this.objective_name}" at (${Math.floor(x)}, ${Math.floor(y)})`);
     }
@@ -176,6 +190,16 @@ class CaptureObjective {
             }
         }
 
+        // Neither side has enough units: partial progress drifts back, to full for
+        // the owner or to 0 if neutral. Kept apart from the capture block above so it
+        // never triggers the recapture logic.
+        if (blueCount < this.capture_amount && redCount < this.capture_amount) {
+            const restingProgress = this.faction === 'blue' ? 1.0 : this.faction === 'red' ? -1.0 : 0.0;
+            const step = (this.progressDecayFactor / this.capture_time) * deltaTime;
+            const gap = restingProgress - this.captureProgress;
+            this.captureProgress += Math.sign(gap) * Math.min(Math.abs(gap), step);
+        }
+
         // Update success animation
         if (this.successAnimationActive) {
             this.successAnimationTimer += deltaTime;
@@ -215,6 +239,13 @@ class CaptureObjective {
             return;
         }
 
+        // Stay silent for a while after giving up
+        if (this.quietTimer > 0) {
+            this.quietTimer -= deltaTime;
+            this.repulsionWaveActive = false;
+            return;
+        }
+
         // Update check timer
         this.repulsionCheckTimer += deltaTime;
 
@@ -222,8 +253,8 @@ class CaptureObjective {
         if (!this.repulsionWaveActive && this.repulsionCheckTimer >= this.repulsionCheckInterval) {
             this.repulsionCheckTimer = 0;
 
-            // Check if on red tile
-            if (this.isOnRedTile()) {
+            // Check if on red tile, and whether enough units could answer
+            if (this.isOnRedTile() && this.hasEnoughUnitsToCall(entities)) {
                 // Start repulsion wave
                 this.repulsionWaveActive = true;
                 this.repulsionWaveRadius = 0;
@@ -252,18 +283,9 @@ class CaptureObjective {
                 if (distance <= this.repulsionWaveRadius && distance > previousRadius) {
                     this.repulsionHitUnits.add(entity.id);
 
-                    // Check if unit is doing capture movement AND inside this objective's capture area
-                    if (entity.captureMovementActive && distance <= this.capture_radius) {
-                        // Queue stop capture movement with random delay
-                        entity.queueStopCaptureMovement();
-                    } else if (entity.captureMovementActive) {
-                        // Already doing capture movement but not inside capture area - reset timeout timer
-                        entity.captureMovementTimer = 0;
-                    } else {
-                        // 70% chance to start capture movement (only if not already doing capture movement)
-                        if (Math.random() < 0.7) {
-                            this.triggerUnitCapture(entity);
-                        }
+                    // Only free units are called, with a 70% chance
+                    if (entity.canAnswerCall() && Math.random() < 0.7) {
+                        this.triggerUnitCapture(entity);
                     }
                 }
             }
@@ -275,6 +297,61 @@ class CaptureObjective {
                 this.repulsionWaveTimer = 0;
             }
         }
+    }
+
+    // Red units currently on duty for this objective
+    getCalledUnits(entities) {
+        return entities.filter(e => e.faction === 'red' && e.isOnCaptureDuty() &&
+            e.getCaptureCallId() === this.id);
+    }
+
+    // Free red units within call range with a clear line, counted up to `needed`
+    countFreeUnits(entities, needed) {
+        let count = 0;
+        for (const entity of entities) {
+            if (count >= needed) break;
+            if (!entity.canAnswerCall()) continue;
+            if (Math.hypot(entity.x - this.x, entity.y - this.y) > this.repulsionMaxRadius) continue;
+            if (this.hasUnobstructedLine(entity.x, entity.y)) count++;
+        }
+        return count;
+    }
+
+    hasEnoughUnitsToCall(entities) {
+        const missing = this.capture_amount - this.getCalledUnits(entities).length;
+        return missing <= 0 || this.countFreeUnits(entities, missing) >= missing;
+    }
+
+    // Track how long the current call has been stuck
+    updateCallState(deltaTime, entities) {
+        const called = this.faction === 'red' ? [] : this.getCalledUnits(entities);
+        const allHolding = called.length > 0 && called.every(e => e.captureHolding);
+        this.calledCount = called.length;
+        this.allHoldingTimer = allHolding ? this.allHoldingTimer + deltaTime : 0;
+
+        this.isShortOfUnits = false;
+        if (allHolding) {
+            // Other red units already inside the circle count towards the capture too
+            const others = entities.filter(e => e.faction === 'red' && !e.isDying &&
+                !called.includes(e) &&
+                Math.hypot(e.x - this.x, e.y - this.y) <= this.capture_radius).length;
+            const missing = this.capture_amount - called.length - others;
+            this.isShortOfUnits = missing > 0 && this.countFreeUnits(entities, missing) < missing;
+        }
+        this.shortTimer = this.isShortOfUnits ? this.shortTimer + deltaTime : 0;
+    }
+
+    // Release everyone called here and stay quiet for a while
+    giveUpCall(entities) {
+        for (const entity of this.getCalledUnits(entities)) {
+            entity.stopCaptureMovement(entities);
+        }
+        this.quietTimer = this.quietDuration;
+        this.repulsionWaveActive = false;
+        this.calledCount = 0;
+        this.isShortOfUnits = false;
+        this.shortTimer = 0;
+        this.allHoldingTimer = 0;
     }
 
     // Check line of sight from unit to objective (blocked by walls AND water)
@@ -309,20 +386,32 @@ class CaptureObjective {
             return; // Blocked by wall or water
         }
 
-        // Calculate random position inside the capture circle
-        const angle = Math.random() * Math.PI * 2;
-        const radius = Math.random() * this.capture_radius;
-        const targetX = this.x + Math.cos(angle) * radius;
-        const targetY = this.y + Math.sin(angle) * radius;
+        const point = this.getStandingPoint(entity);
 
         // Queue capture movement with random 0-1s delay
         entity.queueCaptureMovement({
-            x: targetX,
-            y: targetY,
+            x: point.x,
+            y: point.y,
             objectiveId: this.id,
             objectiveX: this.x,
             objectiveY: this.y
         });
+    }
+
+    // Random reachable point for a unit: a ring outside the icon's push zone and
+    // inside the capture circle, spread evenly by area
+    getStandingPoint(entity) {
+        const pushRadius = Math.max(this.collisionRadius,
+            this.linkedObject?.expandedCollisionRadius ?? 0);
+        const outer = this.capture_radius - this.standingOuterMargin;
+        const inner = Math.min(outer, pushRadius + entity.radius + this.standingIconMargin);
+
+        const angle = Math.random() * Math.PI * 2;
+        const radius = Math.sqrt(inner * inner + Math.random() * (outer * outer - inner * inner));
+        return {
+            x: this.x + Math.cos(angle) * radius,
+            y: this.y + Math.sin(angle) * radius
+        };
     }
 
     completeCaptureForFaction(newFaction, entities) {
@@ -351,6 +440,11 @@ class CaptureObjective {
 
         // Apply distress reduction to friendly units
         this.applyDistressReduction(entities, newFaction);
+
+        // Red groups that took part gather around the objective
+        if (newFaction === 'red' && typeof aiAssignmentCoordinator !== 'undefined') {
+            aiAssignmentCoordinator.onObjectiveCaptured(this);
+        }
     }
 
     applyDistressReduction(entities, capturingFaction) {
@@ -435,8 +529,8 @@ class CaptureObjective {
             if (this.faction === 'none') {
                 // Initial capture: expand from center to edge
                 progressRadius = this.capture_radius * Math.abs(this.captureProgress);
-                // Use capturing faction's color
-                progressColor = this.capturingFaction === 'blue'
+                // Colour of whoever the progress belongs to (above 0 blue, below 0 red)
+                progressColor = this.captureProgress > 0
                     ? 'rgba(0, 100, 255, 0.5)'
                     : 'rgba(255, 50, 50, 0.5)';
             } else {
@@ -456,9 +550,6 @@ class CaptureObjective {
                     ctx.arc(screenX, screenY, shrinkRadius, 0, Math.PI * 2);
                     ctx.fill();
                 }
-
-                
-                return;
             }
 
             // Only draw if radius is positive (for initial capture case)
@@ -545,6 +636,32 @@ class CaptureObjectiveManager {
         for (const objective of this.objectives) {
             objective.update(deltaTime, entities);
         }
+        this.releaseStuckCalls(deltaTime, entities);
+    }
+
+    // Give up calls that can't succeed. Of two nearby objectives that are both short,
+    // only one gives up (fewer units, or the later one if equal) so its units can
+    // join the other.
+    releaseStuckCalls(deltaTime, entities) {
+        for (const objective of this.objectives) {
+            objective.updateCallState(deltaTime, entities);
+        }
+
+        this.objectives.forEach((objective, index) => {
+            if (objective.allHoldingTimer >= objective.holdTimeLimit) {
+                objective.giveUpCall(entities);
+                return;
+            }
+            if (objective.shortTimer < objective.shortTimeLimit) return;
+
+            const rivalGivesUpInstead = this.objectives.some((other, otherIndex) =>
+                other !== objective && other.isShortOfUnits &&
+                Math.hypot(other.x - objective.x, other.y - objective.y) <= objective.rivalRange &&
+                (other.calledCount < objective.calledCount ||
+                    (other.calledCount === objective.calledCount && otherIndex > index)));
+
+            if (!rivalGivesUpInstead) objective.giveUpCall(entities);
+        });
     }
 
     drawAll(ctx, camera) {

@@ -55,8 +55,27 @@ class MinHeap {
     }
 }
 
+// Walkability answers shared by all flow fields (0 = not tested, 1 = walkable, 2 = blocked).
+// Discarded when the terrain image, the map size or the cell size changes.
+const walkableCache = { image: null, key: '', cells: null };
+
+function getWalkableCells(cols, rows, mapWidth, mapHeight, cellSize) {
+    const image = typeof terrainImageData !== 'undefined' ? terrainImageData : null;
+    const key = `${mapWidth}x${mapHeight}@${cellSize}`;
+    if (!walkableCache.cells || walkableCache.image !== image || walkableCache.key !== key) {
+        walkableCache.image = image;
+        walkableCache.key = key;
+        walkableCache.cells = new Uint8Array(cols * rows);
+    }
+    return walkableCache.cells;
+}
+
 class FlowField {
-    constructor(goalX, goalY, mapWidth, mapHeight, cellSize = 10) {
+    // options.stepCost(x, y): multiplier for a step into the cell at x, y
+    // options.sliced: don't calculate at once; call process(cells) until it returns true
+    constructor(goalX, goalY, mapWidth, mapHeight, cellSize = 10, options = {}) {
+        this.stepCost = options.stepCost || null;
+        this.openList = null;
         this.goalX = goalX;
         this.goalY = goalY;
         this.cellSize = cellSize;
@@ -82,8 +101,11 @@ class FlowField {
         
         console.log(`FlowField created: ${this.cols}×${this.rows} = ${this.cols * this.rows} cells`);
         
-        // Calculate immediately
-        this.calculate();
+        this.walkableCells = getWalkableCells(this.cols, this.rows, mapWidth, mapHeight, cellSize);
+        
+        // Calculate immediately, unless the caller builds it in slices
+        this.start();
+        if (!options.sliced) this.calculate();
     }
     
     worldToGrid(x, y) {
@@ -106,6 +128,11 @@ class FlowField {
         return false;
     }
     
+    const index = row * this.cols + col;
+    if (this.walkableCells[index] !== 0) {
+        return this.walkableCells[index] === 1;
+    }
+    
     // Sample multiple points within the cell (not just center)
     const worldPos = this.gridToWorld(col, row);
     const samplePoints = [
@@ -120,16 +147,24 @@ class FlowField {
     for (const point of samplePoints) {
         const terrainType = TerrainManager.getTerrainType(point.x, point.y);
         if (terrainType === 'wall' || terrainType === 'water') {
+            this.walkableCells[index] = 2;
             return false;
         }
     }
     
+    this.walkableCells[index] = 1;
     return true;
 }
     
     calculate() {
         const startTime = performance.now();
-        
+        const processedCells = this.process(Infinity).processed;
+        const endTime = performance.now();
+        console.log(`Flow field calculated in ${(endTime - startTime).toFixed(2)}ms (${processedCells} cells processed)`);
+    }
+    
+    // Put the goal on the open list
+    start() {
         // Convert goal to grid coordinates
         const goalGrid = this.worldToGrid(this.goalX, this.goalY);
         
@@ -139,6 +174,13 @@ class FlowField {
         // Start at goal with cost 0
         this.costGrid[goalGrid.row][goalGrid.col] = 0;
         openList.push({ col: goalGrid.col, row: goalGrid.row, cost: 0 });
+        this.openList = openList;
+    }
+    
+    // Work on up to maxCells cells; done is true when the field is complete
+    process(maxCells) {
+        const openList = this.openList;
+        if (!openList) return { done: true, processed: 0 };
         
         // 8-directional movement (cardinal + diagonal)
         const neighbors = [
@@ -155,7 +197,7 @@ class FlowField {
         let processedCells = 0;
         
         // Dijkstra's algorithm (reverse - from goal outward)
-        while (openList.length > 0) {
+        while (openList.length > 0 && processedCells < maxCells) {
             // Find lowest cost cell (simple approach - could use proper heap)
             const current = openList.pop();
             if (!current) break;
@@ -171,9 +213,18 @@ class FlowField {
                 if (!this.isWalkable(nextCol, nextRow)) {
                     continue;
                 }
+                // No diagonal step past the corner of a wall: a man is too wide for it
+                if (neighbor.dcol && neighbor.drow &&
+                    (!this.isWalkable(nextCol, current.row) || !this.isWalkable(current.col, nextRow))) {
+                    continue;
+                }
                 
                 // Calculate new cost
-                const newCost = current.cost + neighbor.cost;
+                let newCost = current.cost + neighbor.cost;
+                if (this.stepCost) {
+                    newCost = current.cost + neighbor.cost *
+                        this.stepCost((nextCol + 0.5) * this.cellSize, (nextRow + 0.5) * this.cellSize);
+                }
                 
                 // If this path is better
                 if (newCost < this.costGrid[nextRow][nextCol]) {
@@ -193,8 +244,9 @@ class FlowField {
             }
         }
         
-        const endTime = performance.now();
-        console.log(`Flow field calculated in ${(endTime - startTime).toFixed(2)}ms (${processedCells} cells processed)`);
+        const done = openList.length === 0;
+        if (done) this.openList = null;
+        return { done, processed: processedCells };
     }
     
     getDirection(x, y) {

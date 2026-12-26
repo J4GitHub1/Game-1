@@ -2,6 +2,31 @@
 
 // Entity Management System
 
+// True if a unit must not be pushed to this spot
+function isPushBlocked(x, y) {
+    const terrain = TerrainManager.getTerrainType(x, y);
+    return terrain === 'wall' || terrain === 'water';
+}
+
+// Combat reaction settings
+const HIT_DISTRESS = 10;                    // Distress from being hit
+const HIT_DISTRESS_FLANKED = 15;            // Distress from being hit from outside the view cone
+const ELEVATION_CONE_PER_METRE = 0.015;     // Shot cone change per metre of height difference
+
+// All-round awareness: an enemy this near, for this long, is noticed from any side
+const AWARENESS_RANGE = 50;                 // px
+const AWARENESS_DELAY = 1;                  // s
+
+// Charge order (double right-click)
+const CHARGE_SPEED_FACTOR = 1.5;            // times usual speed
+const CHARGE_CONTACT_DELAY = 0.5;           // s he runs on after first contact
+const CHARGE_ARRIVAL_RADIUS = 10;           // px, slows down only this close to the goal
+const CHARGE_STAND_TIME = 2;                // s without an enemy in reach before he acts freely again
+const CHARGE_SHOUT_TIME = 1.5;              // s "Hooray!" shows
+
+// On Offensive a man with gun and blade goes for an enemy this near while he reloads
+const RELOAD_MELEE_RANGE = 50;              // px
+
 class Entity {
     static nextId = 0;
 
@@ -102,15 +127,20 @@ class Entity {
         // Capture movement system (triggered by repulsion waves)
         this.captureMovementActive = false;  // Whether capture-triggered movement is active
         this.captureObjectiveId = null;      // ID of the capture objective that triggered movement
-        this.captureMovementTimer = 0;       // Timer for 10-second timeout
-        this.captureMovementTimeout = 10.0;   // Stop after 10 seconds if not renewed
+        this.captureMovementTimer = 0;       // Time spent walking to the standing point
+        this.captureHolding = false;         // Standing still on the objective, still on duty
+        this.captureStandPoint = null;       // Where this unit is heading inside the circle {x, y}
+        this.captureTravelLimit = 0;         // Give up walking after this many seconds
+        this.captureInsideTimer = 0;         // Time spent walking while already inside the circle
+        this.captureOwnedTimer = 0;          // Time on duty since red took the objective
+        this.captureTravelBase = 15.0;       // Fixed part of the travel limit
+        this.captureInsideLimit = 3.0;       // Hold after this long inside the circle
+        this.captureLingerDuration = 8.0;    // Stay on a captured objective (outlasts AI job refresh)
+        this.iconTouchMargin = 2;            // How close counts as touching an icon's push zone
         this.captureMovementPending = false; // Whether waiting for reaction delay
         this.captureDelayTimer = 0;          // Reaction delay timer
         this.captureDelayDuration = 0;       // Random 0-1s delay
         this.capturePendingTarget = null;    // Pending target {x, y, objectiveId}
-        this.captureStopPending = false;     // Whether waiting for stop delay
-        this.captureStopDelayTimer = 0;      // Stop delay timer
-        this.captureStopDelayDuration = 0;   // Random 0-0.5s stop delay
 
         // Combat state
         this.isShooting = false;
@@ -131,6 +161,7 @@ class Entity {
 
        // Visual effects
         this.muzzleFlashTimer = 0; // Brief flash when firing (~0.1s)
+        this.shootingTimer = 0; // Time until isShooting is cleared
         this.smokePuffs = []; // Array of {x, y, timer, maxTimer, initialRadius}
         this.shotDelayTimer = 0; // Random delay before executing shot (0-0.5s)
         this.meleeHitFlashTimer = 0; // Brief flash when hit by melee
@@ -165,8 +196,21 @@ class Entity {
         this.meleeTarget = null; // Current melee opponent
         this.meleeCooldownTimer = 0; // Time until next melee swing
         this.meleeHitChance = 0.6; // 60% base hit chance
+        this.snagCheckTimer = 0; // Watches for a man snagged on a wall
+        this.snagTimer = 0;
+        this.snagX = x;
+        this.snagY = y;
+        this.nearbyEnemies = new Map(); // Enemy id -> seconds within AWARENESS_RANGE
+        this.onChargeOrder = false;     // Running in on the player's charge order
+        this.chargeContactTime = null;  // s since first contact on a charge order
+        this.chargeStandTimer = 0;      // > 0 while he stands his ground after a charge
+        this.chargeShoutTimer = 0;      // > 0 while "Hooray!" shows over him
+        this.chargeHunt = false;        // No gun, charged on Offensive: goes after enemies until ordered elsewhere
+        this.chargeHuntTimer = 0;
+        this.chargeHuntLost = 0;        // s since a hunter last had an enemy to go for
+        this.reloadMelee = false;       // Using his blade while the gun is being reloaded
         this.chargedTargets = new Set(); // Track enemies already charged (for cavalry)
-        this.lastChargeTime = 0; // Timestamp of last charge attack
+        this.lastChargeTime = -Infinity; // Game clock time of the last charge (none yet)
         this.chargeCooldown = 2.0; // 1 second cooldown between charges
         
         // Visual properties (affected by mounted/leader status)
@@ -263,6 +307,10 @@ class Entity {
                 }
             }
             
+            if (this.onChargeOrder) {
+                speed *= CHARGE_SPEED_FACTOR;
+            }
+
             this.movement_speed = speed;
         }
     }
@@ -311,27 +359,52 @@ class Entity {
         return false;
     }
 
+    // Start marching to a flank spot chosen by the AI (30% faster)
+    startFlank(x, y) {
+        this.flankX = x;
+        this.flankY = y;
+        this.flanking = true;
+        this.updateVisualProperties();
+    }
+
     // Deactivate flanking mode
     deactivateFlank() {
         this.flankX = null;
         this.flankY = null;
         this.flanking = false;
+        this.updateVisualProperties();
         this.updateVisualProperties(); // Remove speed bonus
     }
 
     // Update rubber band system (red units stay near group average position)
+    // True while the AI wants this unit's group to march on and not break off
+    isHoldingStill() {
+        return typeof aiAssignmentCoordinator !== 'undefined' && this.groupId !== null &&
+            aiAssignmentCoordinator.holdingGroups.has(this.groupId);
+    }
+
     updateRubberBand(deltaTime, allEntities) {
         // Only for red faction units
         if (this.faction !== 'red') return;
 
         // Cancel if any of these conditions
-        if (this.isDying || this.isPanicking || this.isRetreating || this.isHealthRetreat) {
+        if (this.isDying || this.isPanicking || this.isRetreating || this.isHealthRetreat ||
+            this.isOnCaptureDuty()) {
             this.cancelRubberBand();
             return;
         }
 
         // Must be in a group
         if (this.groupId === null) {
+            this.cancelRubberBand();
+            return;
+        }
+
+        // A gathering group closes up on its objective, not on its average position.
+        // A group getting into place isn't pulled about either.
+        if (typeof aiAssignmentCoordinator !== 'undefined' &&
+            (aiAssignmentCoordinator.isGathering(this.groupId) || this.isHoldingStill() ||
+             aiAssignmentCoordinator.isInLine(this.groupId))) {
             this.cancelRubberBand();
             return;
         }
@@ -349,6 +422,7 @@ class Entity {
                     const target = this.rubberBandPendingTarget;
                     this.rubberBandActive = true;
                     this.rubberBandDistance = target.distance;
+                    this.flowField = null; // An old route would lead elsewhere
 
                     // Move towards group average position
                     this.targetX = target.x;
@@ -468,12 +542,6 @@ class Entity {
     // Queue capture movement with random delay (called by CaptureObjective.triggerUnitCapture)
     // target: {x, y, objectiveId, objectiveX, objectiveY}
     queueCaptureMovement(target) {
-        // If already doing capture movement for same objective, just renew the timer
-        if (this.captureMovementActive && this.captureObjectiveId === target.objectiveId) {
-            this.captureMovementTimer = 0; // Renewal
-            return;
-        }
-
         // Start pending with random 0-1s delay
         this.captureMovementPending = true;
         this.captureDelayTimer = 0;
@@ -481,92 +549,144 @@ class Entity {
         this.capturePendingTarget = target;
     }
 
-    // Start capture movement immediately (called after delay completes)
-    startCaptureMovement(objectiveId) {
+    // Walk to a standing point as part of a call. moveTo cancels calls, so the
+    // duty state is set after it.
+    walkToCapturePoint(objectiveId, point) {
+        const elapsed = this.captureMovementTimer;
+        const travelLimit = this.captureTravelLimit;
+
+        this.moveTo(point.x, point.y);
+        this.flowField = null;
+
         this.captureMovementActive = true;
         this.captureObjectiveId = objectiveId;
-        this.captureMovementTimer = 0; // Reset timer on start/renewal
+        this.captureStandPoint = point;
+        this.captureMovementTimer = elapsed;
+        this.captureTravelLimit = travelLimit;
     }
 
-    // Update capture movement timer (6 second timeout) and process pending delay
+    // Start (or restart) the travel clock for a walk to the given point
+    startCaptureTravelClock(point) {
+        const distance = Math.hypot(point.x - this.x, point.y - this.y);
+        this.captureMovementTimer = 0;
+        this.captureTravelLimit = this.captureTravelBase +
+            2 * (distance / Math.max(1, this.movement_speed));
+    }
+
+    // Stand still on the objective while staying on duty
+    holdCapturePosition() {
+        this.captureHolding = true;
+        this.captureInsideTimer = 0;
+        this.targetX = null;
+        this.targetY = null;
+        this.finalTargetX = null;
+        this.finalTargetY = null;
+        this.isMoving = false;
+        this.velocity = { x: 0, y: 0 };
+        this.flowField = null;
+    }
+
+    // Drive a unit that has been called to an objective
     updateCaptureMovement(deltaTime, allEntities) {
-        // Process pending capture movement (reaction delay)
-        if (this.captureMovementPending) {
-            this.captureDelayTimer += deltaTime;
-
-            if (this.captureDelayTimer >= this.captureDelayDuration) {
-                // Delay complete - execute capture movement
-                this.captureMovementPending = false;
-                this.captureDelayTimer = 0;
-
-                if (this.capturePendingTarget) {
-                    const target = this.capturePendingTarget;
-                    this.capturePendingTarget = null;
-
-                    // Turn towards objective
-                    const dx = target.objectiveX - this.x;
-                    const dy = target.objectiveY - this.y;
-                    this.targetHeading = Math.atan2(dy, dx);
-                    this.isRotating = true;
-
-                    // Move to target position inside capture circle
-                    this.moveTo(target.x, target.y);
-                    this.isMoving = true;
-
-                    // Mark as capture movement
-                    this.startCaptureMovement(target.objectiveId);
-                }
-            }
+        // A dying unit or a cannon crew member no longer answers any call
+        if (this.isDying || this.isCrewMember) {
+            this.cancelCaptureMovement();
             return;
         }
 
-        // Process pending stop (stop delay)
-        if (this.captureStopPending) {
-            this.captureStopDelayTimer += deltaTime;
+        if (!this.captureMovementPending && !this.captureMovementActive) return;
 
-            if (this.captureStopDelayTimer >= this.captureStopDelayDuration) {
-                // Delay complete - execute stop
-                this.captureStopPending = false;
-                this.captureStopDelayTimer = 0;
+        const objectiveId = this.captureMovementPending
+            ? this.capturePendingTarget.objectiveId
+            : this.captureObjectiveId;
+        const objective = captureObjectiveManager.getAllObjectives().find(o => o.id === objectiveId);
+
+        if (!objective) {
+            this.stopCaptureMovement(allEntities);
+            return;
+        }
+
+        // Objective taken: stand still a little longer, then release
+        if (objective.faction === 'red') {
+            if (this.captureMovementPending) {
+                this.captureMovementPending = false;
+                this.capturePendingTarget = null;
+                this.captureMovementActive = true;
+                this.captureObjectiveId = objectiveId;
+            }
+            if (!this.captureHolding) this.holdCapturePosition();
+            this.captureOwnedTimer += deltaTime;
+            if (this.captureOwnedTimer >= this.captureLingerDuration) {
                 this.stopCaptureMovement(allEntities);
             }
             return;
         }
+        this.captureOwnedTimer = 0;
 
-        if (!this.captureMovementActive) return;
+        const inside = Math.hypot(objective.x - this.x, objective.y - this.y) <= objective.capture_radius;
 
+        // Reaction delay, then either hold or start walking
+        if (this.captureMovementPending) {
+            this.captureDelayTimer += deltaTime;
+            if (this.captureDelayTimer < this.captureDelayDuration) return;
+
+            const target = this.capturePendingTarget;
+            this.captureMovementPending = false;
+            this.captureDelayTimer = 0;
+            this.capturePendingTarget = null;
+
+            if (inside) {
+                this.captureMovementActive = true;
+                this.captureObjectiveId = objectiveId;
+                this.holdCapturePosition();
+            } else {
+                const point = { x: target.x, y: target.y };
+                this.startCaptureTravelClock(point);
+                this.walkToCapturePoint(objectiveId, point);
+            }
+            return;
+        }
+
+        if (this.captureHolding) {
+            if (inside) return;
+
+            // Pushed out of the circle: walk back in
+            const point = this.captureStandPoint ?? { x: objective.x, y: objective.y };
+            if (!objective.hasUnobstructedLine(this.x, this.y)) {
+                this.stopCaptureMovement(allEntities);
+                return;
+            }
+            this.captureHolding = false;
+            this.startCaptureTravelClock(point);
+            this.walkToCapturePoint(objectiveId, point);
+            return;
+        }
+
+        // Walking
         this.captureMovementTimer += deltaTime;
+        this.captureInsideTimer = inside ? this.captureInsideTimer + deltaTime : 0;
+        const lostTarget = this.targetX === null || !this.isMoving;
 
-        // Stop after 6 seconds if not renewed
-        if (this.captureMovementTimer >= this.captureMovementTimeout) {
+        if (inside && (lostTarget || this.captureInsideTimer > this.captureInsideLimit)) {
+            this.holdCapturePosition();
+        } else if (this.captureMovementTimer >= this.captureTravelLimit) {
             this.stopCaptureMovement(allEntities);
+        } else if (lostTarget) {
+            // Knocked back or halted: walk again if the way is clear
+            if (objective.hasUnobstructedLine(this.x, this.y)) {
+                this.walkToCapturePoint(objectiveId, this.captureStandPoint);
+            } else {
+                this.stopCaptureMovement(allEntities);
+            }
         }
     }
 
-    // Queue stop capture movement with random delay (called when hit by wave inside capture area)
-    queueStopCaptureMovement() {
-        if (!this.captureMovementActive) return;
-        if (this.captureStopPending) return; // Already pending
-
-        this.captureStopPending = true;
-        this.captureStopDelayTimer = 0;
-        this.captureStopDelayDuration = Math.random() * 0.5; // 0-0.5 second
-    }
-
-    // Stop capture movement and disperse (called when hit by wave inside capture area or timeout)
+    // Release a unit from its call and disperse
     stopCaptureMovement(allEntities) {
-        // Clear pending states
-        this.captureMovementPending = false;
-        this.captureDelayTimer = 0;
-        this.capturePendingTarget = null;
-        this.captureStopPending = false;
-        this.captureStopDelayTimer = 0;
+        const wasActive = this.captureMovementActive;
+        this.cancelCaptureMovement();
 
-        if (!this.captureMovementActive) return;
-
-        this.captureMovementActive = false;
-        this.captureObjectiveId = null;
-        this.captureMovementTimer = 0;
+        if (!wasActive) return;
 
         // Clear movement
         this.targetX = null;
@@ -579,18 +699,62 @@ class Entity {
         this.disperseFromFriendlies(allEntities);
     }
 
+    // True while a call is pending or active (never for dying units or cannon crew)
+    isOnCaptureDuty() {
+        if (this.isDying || this.isCrewMember) return false;
+        return this.captureMovementActive || this.captureMovementPending;
+    }
+
+    // True if this red unit is free to answer a flag's call
+    canAnswerCall() {
+        if (this.faction !== 'red' || this.isDying || this.isPanicking) return false;
+        if (this.isRetreating || this.isHealthRetreat || this.isKnockedBack) return false;
+        if (this.isCrewMember || this.hasManualTarget || this.isOnCaptureDuty()) return false;
+        // Men moving up in line must not be pulled out of it
+        if (typeof aiAssignmentCoordinator !== 'undefined' && this.groupId !== null &&
+            aiAssignmentCoordinator.isApproaching(this.groupId)) return false;
+
+        // Busy fighting: living locked target within weapon range
+        const target = this.lockedTarget;
+        if (target && !target.isDying &&
+            Math.hypot(target.x - this.x, target.y - this.y) <= this.weaponRange) {
+            return false;
+        }
+        return true;
+    }
+
+    // True if (targetX, targetY) lies under an objective's icon and this unit
+    // already touches that icon's push zone (cannon crew and moveable objectives excluded)
+    isBlockedByObjectiveIcon(targetX, targetY) {
+        if (this.isCrewMember || typeof captureObjectiveManager === 'undefined') return false;
+
+        return captureObjectiveManager.getAllObjectives().some(objective =>
+            !objective.is_moveable &&
+            objective.shouldRepelUnit(targetX, targetY, this.radius) &&
+            objective.shouldRepelUnit(this.x, this.y, this.radius + this.iconTouchMargin));
+    }
+
+    // Objective this unit is called to (pending or active), or null
+    getCaptureCallId() {
+        if (this.captureMovementPending) return this.capturePendingTarget.objectiveId;
+        return this.captureMovementActive ? this.captureObjectiveId : null;
+    }
+
     // Cancel capture movement (called when other orders given, no disperse)
     cancelCaptureMovement() {
-        // Clear pending states
         this.captureMovementPending = false;
         this.captureDelayTimer = 0;
+        this.captureDelayDuration = 0;
         this.capturePendingTarget = null;
-        this.captureStopPending = false;
-        this.captureStopDelayTimer = 0;
 
         this.captureMovementActive = false;
         this.captureObjectiveId = null;
         this.captureMovementTimer = 0;
+        this.captureHolding = false;
+        this.captureStandPoint = null;
+        this.captureTravelLimit = 0;
+        this.captureInsideTimer = 0;
+        this.captureOwnedTimer = 0;
     }
 
     calculateAttributes(equipment) {
@@ -651,6 +815,16 @@ class Entity {
     }
 
     update(deltaTime, allEntities) {
+    this.updateChargeOrder(deltaTime, allEntities);
+    this.updateChargeHunt(deltaTime, allEntities);
+    this.updateReloadMelee(allEntities);
+    this.updateAwareness(deltaTime, allEntities);
+
+    // Remember when this unit was last hurt (bullets, blades, shells, fire)
+    this.clock = (this.clock || 0) + deltaTime;
+    if (this.previousHealth !== undefined && this.health < this.previousHealth) this.lastHitAt = this.clock;
+    this.previousHealth = this.health;
+
     // Handle knockback (takes priority over all other movement)
     if (this.isKnockedBack) {
         // Apply knockback velocity with friction
@@ -736,11 +910,8 @@ class Entity {
             this.rubberBandDistance = 0;
         }
 
-        // Clear capture movement state when entering panic
-        if (this.captureMovementActive) {
-            this.captureMovementActive = false;
-            this.captureObjectiveId = null;
-        }
+        // Clear capture movement state (active or pending) when entering panic
+        this.cancelCaptureMovement();
 
         // Clear burst state when entering panic
         if (this.isBurstFiring) {
@@ -917,10 +1088,14 @@ class Entity {
         const dy = this.targetY - this.y;
         const distanceToTarget = Math.sqrt(dx * dx + dy * dy);
 
-        // Check if we reached the target
-        if (distanceToTarget < 2) {
-            this.x = this.targetX;
-            this.y = this.targetY;
+        // Check if we reached the target. A target under an objective's icon can't
+        // be reached, so touching the icon's push zone also counts as arriving.
+        const reachedTarget = distanceToTarget < 2;
+        if (reachedTarget || this.isBlockedByObjectiveIcon(this.targetX, this.targetY)) {
+            if (reachedTarget) {
+                this.x = this.targetX;
+                this.y = this.targetY;
+            }
             this.isMoving = false;
             this.isStationary = true;
             this.targetX = null;
@@ -944,9 +1119,15 @@ class Entity {
         
 // Calculate desired velocity (towards target)
 // Use flow field if available, otherwise direct movement
-const hasLineOfSight = this.hasLineOfSightToPosition(this.targetX, this.targetY);
+const routeDirection = typeof followRoute === 'function' ? followRoute(this) : null;
+const hasStraightPath = !routeDirection && this.hasClearPath(this.targetX, this.targetY);
 
-if (hasLineOfSight) {
+if (routeDirection) {
+    this.desiredVelocity = {
+        x: routeDirection.dx * this.movement_speed,
+        y: routeDirection.dy * this.movement_speed
+    };
+} else if (hasStraightPath) {
     // Clear path - use direct movement (most efficient)
     //console.log(`Unit ${this.id}: Line of sight - direct movement`);
     this.desiredVelocity = {
@@ -979,7 +1160,7 @@ if (hasLineOfSight) {
 }
 
 // Arrive behavior: decelerate when approaching target
-const arrivalRadius = 40; // Start slowing at 40px
+const arrivalRadius = (this.onChargeOrder || this.chargeHunt || this.reloadMelee) ? CHARGE_ARRIVAL_RADIUS : 40; // Start slowing here
 if (distanceToTarget < arrivalRadius && distanceToTarget > 2) {
     const arrivalFactor = distanceToTarget / arrivalRadius;
     // Reduce desired velocity (separation/avoidance still apply at full strength)
@@ -996,6 +1177,20 @@ const avoidanceForce = this.calculateCollisionAvoidance(allEntities);
 // Apply wall repulsion (avoid obstacles)
 const wallRepulsion = this.calculateWallRepulsion();
 
+// A man who has hardly moved for 3 seconds is snagged: the push off the walls is
+// balancing his pull forward. He ignores it for a while and slides along the route.
+this.snagCheckTimer += deltaTime;
+if (this.snagCheckTimer >= 3) {
+    if (Math.hypot(this.x - this.snagX, this.y - this.snagY) < this.movement_speed) {
+        this.snagTimer = 4;
+        this.endChargeOrder(); // Jostling for a taken spot: let him shoot again
+    }
+    this.snagCheckTimer = 0;
+    this.snagX = this.x;
+    this.snagY = this.y;
+}
+if (this.snagTimer > 0) this.snagTimer -= deltaTime;
+
 // Apply fire repulsion (avoid fires)
 const fireRepulsion = this.calculateFireRepulsion();
 
@@ -1006,7 +1201,7 @@ const cohesionForce = this.applyCohesionForce();
 const targetWeight = 1.5; // Pull toward goal (reduced so walls can push back)
 const separationWeight = 1.2; // Avoid other units (increased from 0.8 for more natural spacing)
 const avoidanceWeight = 0.6; // Predict collisions
-const wallRepulsionWeight = 1.1; // Push away from walls (VERY strong - stronger than target!)
+const wallRepulsionWeight = this.snagTimer > 0 ? 0 : 1.1; // Push away from walls (VERY strong - stronger than target!)
 const fireRepulsionWeight = 1.0; // Push away from fires (moderate - less than target attraction)
 const cohesionWeight = 0.3; // Gentle pull toward group (low weight to not fight other forces)
 
@@ -1047,11 +1242,23 @@ const combinedForce = {
         if (terrainAtNewPos === 'wall' || terrainAtNewPos === 'water') {
             // About to hit wall - don't move
             console.log(`Unit ${this.id} blocked by terrain at (${Math.floor(newX)}, ${Math.floor(newY)})`);
-            newX = this.x;
-            newY = this.y;
-            this.velocity.x *= 0.5; // Reduce velocity
-            this.velocity.y *= 0.5;
-            this.stuckCounter++;
+            // Slide along the face instead of stopping dead: keep whichever half of
+            // the step is free, the longer one first
+            const freeX = !isPushBlocked(newX, this.y);
+            const freeY = !isPushBlocked(this.x, newY);
+            if (freeX && (!freeY || Math.abs(this.velocity.x) >= Math.abs(this.velocity.y))) {
+                newY = this.y;
+                this.velocity.y = 0;
+            } else if (freeY) {
+                newX = this.x;
+                this.velocity.x = 0;
+            } else {
+                newX = this.x;
+                newY = this.y;
+                this.velocity.x *= 0.5; // Reduce velocity
+                this.velocity.y *= 0.5;
+                this.stuckCounter++;
+            }
         }
 
         // Check for collisions and apply push mechanics
@@ -1073,7 +1280,8 @@ const combinedForce = {
                 if (other.isStationary && !this.isStationary) {
                     // We're moving, they're stationary - push them gently
                     const pushStrength = overlap * 0.5; // Split the push
-                    other.x -= pushX * pushStrength * 0.3; // They move a bit
+                    const nudgedX = other.x - pushX * pushStrength * 0.3; // They move a bit
+                    if (!isPushBlocked(nudgedX, other.y)) other.x = nudgedX;
                     totalPushX += pushX * pushStrength * 0.7; // We move more
                     totalPushY += pushY * pushStrength * 0.7;
                 } else if (!other.isStationary && this.isStationary) {
@@ -1088,9 +1296,11 @@ const combinedForce = {
             }
         }
         
-        // Apply pushes
-        newX += totalPushX;
-        newY += totalPushY;
+        // Apply pushes, unless they would put us into a wall or water
+        if (!isPushBlocked(newX + totalPushX, newY + totalPushY)) {
+            newX += totalPushX;
+            newY += totalPushY;
+        }
         
         // Wall repulsion handles obstacle avoidance - no hard barrier needed!
         
@@ -1380,8 +1590,12 @@ const combinedForce = {
                         separationX /= sepMag;
                         separationY /= sepMag;
                     }
-                    this.x += separationX * deltaTime * 15;
-                    this.y += separationY * deltaTime * 15;
+                    const nudgeX = this.x + separationX * deltaTime * 15;
+                    const nudgeY = this.y + separationY * deltaTime * 15;
+                    if (!isPushBlocked(nudgeX, nudgeY)) {
+                        this.x = nudgeX;
+                        this.y = nudgeY;
+                    }
                 }
 
                 // Apply attraction if near the capture radius edge (60%+)
@@ -1390,8 +1604,12 @@ const combinedForce = {
                     const clampedStrength = Math.min(pullStrength, 1.0);
                     const attractX = -(dx / distance) * clampedStrength;
                     const attractY = -(dy / distance) * clampedStrength;
-                    this.x += attractX * deltaTime * 10;
-                    this.y += attractY * deltaTime * 10;
+                    const pullX = this.x + attractX * deltaTime * 10;
+                    const pullY = this.y + attractY * deltaTime * 10;
+                    if (!isPushBlocked(pullX, pullY)) {
+                        this.x = pullX;
+                        this.y = pullY;
+                    }
                 }
 
                 // Orient outward when inside capture radius (face away from cannon)
@@ -1419,6 +1637,11 @@ const combinedForce = {
     // UPDATE VISUAL EFFECT TIMERS
     if (this.muzzleFlashTimer > 0) {
         this.muzzleFlashTimer -= deltaTime;
+    }
+
+    if (this.shootingTimer > 0) {
+        this.shootingTimer -= deltaTime;
+        if (this.shootingTimer <= 0) this.isShooting = false;
     }
     
     if (this.meleeHitFlashTimer > 0) {
@@ -1504,7 +1727,16 @@ if (this.hasManualTarget && this.lockedTarget) {
         console.log(`Entity ${this.id} manual target died - reverting to stance behavior`);
         this.hasManualTarget = false;
         this.lockedTarget = null;
+        this.lockFromHit = null;
     } 
+    // Red doesn't stand and take it from a shooter it can't reach: drop the lock so
+    // the offensive behaviour below takes over and closes in
+    else if (this.faction === 'red' && this.lockFromHit === this.lockedTarget &&
+             Math.hypot(this.lockedTarget.x - this.x, this.lockedTarget.y - this.y) > this.weaponRange) {
+        this.hasManualTarget = false;
+        this.lockedTarget = null;
+        this.lockFromHit = null;
+    }
     // Clear manual target if target is no longer in FOV (lost sight)
     else {
         const enemiesInFOV = this.scanForEnemies(allEntities);
@@ -1514,6 +1746,7 @@ if (this.hasManualTarget && this.lockedTarget) {
             console.log(`Entity ${this.id} lost sight of manual target - reverting to stance behavior`);
             this.hasManualTarget = false;
             this.lockedTarget = null;
+            this.lockFromHit = null;
         }
     }
 }
@@ -1521,10 +1754,19 @@ if (this.hasManualTarget && this.lockedTarget) {
 // FOV TARGET LOCKING BASED ON STANCE
 if (!this.isDying && !this.isPanicking && !this.hasManualTarget) {
     const enemiesInFOV = this.scanForEnemies(allEntities);
+    // Someone close by and unwatched for a while
+    const pressing = this.getPressingEnemy(enemiesInFOV, allEntities);
     
     if (this.stance === 'none') {
+        if (pressing) {
+            if (this.lockedTarget !== pressing) {
+                this.lockedTarget = pressing;
+                this.targetLockDuration = 3 + Math.random() * 2;
+            }
+            this.targetLockTimer = 0;
+            this.turnTowards(pressing);
         // NONE: Lock onto random enemy, re-pick every 3-5 seconds
-        if (enemiesInFOV && enemiesInFOV.length > 0) {
+        } else if (enemiesInFOV && enemiesInFOV.length > 0) {
             // Update timer
             this.targetLockTimer += deltaTime;
             
@@ -1562,7 +1804,11 @@ if (!this.isDying && !this.isPanicking && !this.hasManualTarget) {
         // DEFENSIVE: FOV stays fixed, but engage enemies in view
         this.targetLockTimer = 0;
         
-        if (enemiesInFOV && enemiesInFOV.length > 0) {
+        // A man at his back only takes over if nobody in view can be shot at
+        if (pressing && !(enemiesInFOV && enemiesInFOV.some(e => e.distance <= this.weaponRange))) {
+            this.lockedTarget = pressing;
+            this.turnTowards(pressing);
+        } else if (enemiesInFOV && enemiesInFOV.length > 0) {
             // Sort by distance, pick nearest (but don't rotate toward them)
             enemiesInFOV.sort((a, b) => a.distance - b.distance);
             this.lockedTarget = enemiesInFOV[0].entity;
@@ -1576,7 +1822,10 @@ if (!this.isDying && !this.isPanicking && !this.hasManualTarget) {
         // OFFENSIVE: Always scan and lock nearest enemy
         this.targetLockTimer = 0;
         
-        if (enemiesInFOV && enemiesInFOV.length > 0) {
+        if (pressing) {
+            this.lockedTarget = pressing;
+            this.turnTowards(pressing);
+        } else if (enemiesInFOV && enemiesInFOV.length > 0) {
             // Sort by distance, pick nearest
             enemiesInFOV.sort((a, b) => a.distance - b.distance);
             this.lockedTarget = enemiesInFOV[0].entity;
@@ -1606,12 +1855,15 @@ const canAIControl = (
     this.weaponRange > 20 &&        // Exclude melee-only units
     this.targetX === null &&
     this.targetY === null &&
-    !this.hasManualTarget
+    !this.hasManualTarget &&
+    !this.isOnCaptureDuty() &&      // Called units hold the objective, they don't chase
+    this.chargeStandTimer <= 0 &&   // Charged home: stays in the melee
+    !this.reloadMelee &&            // Busy with the blade
+    !this.isHoldingStill()          // Nor do groups still getting into place
 );
 
 if (canAIControl) {
     const enemiesInFOV = this.scanForEnemies(allEntities);
-
     if (enemiesInFOV && enemiesInFOV.length > 0) {
         // Sort by distance (nearest first)
         enemiesInFOV.sort((a, b) => a.distance - b.distance);
@@ -1709,7 +1961,6 @@ if (this.aiControlled && this.isMoving && this.targetX !== null) {
         this.aiLastTargetUpdate = 0;
 
         const enemiesInFOV = this.scanForEnemies(allEntities);
-
         if (enemiesInFOV && enemiesInFOV.length > 0) {
             // Recalculate target
             enemiesInFOV.sort((a, b) => a.distance - b.distance);
@@ -1766,6 +2017,8 @@ const canRetreat = (
     !this.isDying &&
     !this.isPanicking &&
     !this.isRetreating &&
+    this.chargeStandTimer <= 0 &&   // Charged home: doesn't back out of the melee
+    !this.reloadMelee &&
     this.weaponRange > 20 &&        // Exclude melee-only units
     !this.hasManualTarget &&
     this.targetX === null &&        // No manual movement orders
@@ -1819,7 +2072,7 @@ if (canHealthRetreat) {
 // === RUBBER BAND SYSTEM (Red units stay near group) ===
 this.updateRubberBand(deltaTime, allEntities);
 
-// === CAPTURE MOVEMENT TIMEOUT (6 seconds if not renewed) ===
+// === CAPTURE DUTY ===
 this.updateCaptureMovement(deltaTime, allEntities);
 
     // COMBAT: CHECK IF ENEMY IN WEAPON RANGE AND FIRE
@@ -1839,7 +2092,7 @@ this.updateCaptureMovement(deltaTime, allEntities);
             
             if (Math.abs(angleDiff) <= this.weaponRangeAngle / 2) {
                 // Target is in weapon range cone - attempt to fire
-                if (!this.isReloading && this.shootCooldown <= 0 && this.ranged_magazine_current > 0) {
+                if (!this.onChargeOrder && !this.isReloading && this.shootCooldown <= 0 && this.ranged_magazine_current > 0) {
                     // Start shot delay timer if not already counting
                     if (this.shotDelayTimer === 0) {
                         this.shotDelayTimer = Math.random() * 0.5; // Random 0-0.5s delay
@@ -1981,7 +2234,7 @@ performMeleeAttack() {
             this.chargedTargets.add(this.meleeTarget.id);
             
             // Update last charge time
-            this.lastChargeTime = performance.now() / 1000; // Convert to seconds
+            this.lastChargeTime = gameClock.time;
             
             // Trigger charge impact visual
             this.chargeImpactTimer = 0.2; // 0.2 second impact effect
@@ -2051,7 +2304,7 @@ isPerformingCharge() {
     if (this.chargedTargets.has(this.meleeTarget.id)) return false;
     
     // 4. Charge cooldown must be ready (1 second between charges)
-    const currentTime = performance.now() / 1000; // Convert to seconds
+    const currentTime = gameClock.time;
     if (currentTime - this.lastChargeTime < this.chargeCooldown) return false;
     
     return true;
@@ -2369,6 +2622,18 @@ calculateFireRepulsion() {
     return { x: repulsionX, y: repulsionY };
 }
 
+// Can a unit walk straight there? Unlike sight and fire, walking is stopped by water too.
+hasClearPath(targetX, targetY) {
+    const dx = targetX - this.x;
+    const dy = targetY - this.y;
+    const samples = Math.ceil(Math.hypot(dx, dy) / 5);
+    for (let i = 1; i <= samples; i++) {
+        const t = i / samples;
+        if (isPushBlocked(this.x + dx * t, this.y + dy * t)) return false;
+    }
+    return true;
+}
+
 // Check line of sight to a specific position (blocked by walls only, NOT water)
 hasLineOfSightToPosition(targetX, targetY) {
     const dx = targetX - this.x;
@@ -2419,6 +2684,10 @@ updateElevation() {
     }
     
     // Check for deadly height change - unit fell into hole/water/wall
+    // A pixel that is neither grey, wall nor water (painted colour, the blur JPG leaves
+    // around walls and lakes, off the map) says nothing about height: it is not a drop.
+    if (terrainType === 'unknown') return;
+    
     if (this.elevation === 0 && this.previousElevation > 0 && !this.isDying) {
         console.log(`Entity ${this.id} (${this.faction}) fell to elevation 0 - perishing!`);
         this.health = 0; // Will trigger death in next update cycle
@@ -2426,6 +2695,242 @@ updateElevation() {
     
     // Update previous elevation for next check
     this.previousElevation = this.elevation;
+}
+
+// === CHARGE ORDER ===
+// Run in at speed without shooting. Call after moveTo, which ends any earlier charge.
+startChargeOrder() {
+    this.onChargeOrder = true;
+    this.chargeContactTime = null;
+    this.chargeStandTimer = 0;
+    // Men with nothing to shoot with keep after the enemy when the run is over
+    this.chargeHunt = this.stance === 'offensive' && !(this.ranged_range > 0);
+    this.chargeHuntTimer = 0;
+
+    // A shot being prepared is dropped
+    this.shotDelayTimer = 0;
+    this.isBurstFiring = false;
+    this.burstShotsRemaining = 0;
+    this.burstDelayTimer = 0;
+
+    // The snag check starts afresh from here
+    this.snagCheckTimer = 0;
+    this.snagTimer = 0;
+    this.snagX = this.x;
+    this.snagY = this.y;
+
+    this.updateVisualProperties();
+}
+
+// Back to usual speed and shooting. Where he is heading stays as it is.
+endChargeOrder() {
+    if (!this.onChargeOrder) return;
+    this.onChargeOrder = false;
+    this.chargeContactTime = null;
+    this.updateVisualProperties();
+}
+
+// A living enemy close enough to strike, on any side, with no wall between
+hasEnemyInReach(allEntities) {
+    return allEntities.some(e => e.faction !== this.faction && !e.isDying &&
+        Math.hypot(e.x - this.x, e.y - this.y) <= this.melee_range &&
+        this.hasLineOfSightToPosition(e.x, e.y));
+}
+
+updateChargeOrder(deltaTime, allEntities) {
+    if (this.chargeShoutTimer > 0) this.chargeShoutTimer -= deltaTime;
+
+    if (this.chargeStandTimer > 0) {
+        if (this.isDying || this.isPanicking || this.isRetreating) this.chargeStandTimer = 0;
+        else if (this.hasEnemyInReach(allEntities)) this.chargeStandTimer = CHARGE_STAND_TIME;
+        else this.chargeStandTimer -= deltaTime;
+    }
+
+    if (!this.onChargeOrder) return;
+    if (this.isDying || this.isPanicking || this.isRetreating || this.isCrewMember) {
+        this.endChargeOrder();
+        return;
+    }
+    // Arrived, stuck or knocked away. A man who has got to the enemy stands his ground.
+    if (this.targetX === null || !this.isMoving) {
+        if (this.chargeContactTime !== null || this.hasEnemyInReach(allEntities)) {
+            this.chargeStandTimer = CHARGE_STAND_TIME;
+        }
+        this.endChargeOrder();
+        return;
+    }
+    if (this.chargeContactTime === null) {
+        if (this.hasEnemyInReach(allEntities)) this.chargeContactTime = 0;
+        return;
+    }
+    // He runs on into the enemy line for a moment, then stops and fights
+    this.chargeContactTime += deltaTime;
+    if (this.chargeContactTime >= CHARGE_CONTACT_DELAY - 1e-6) {
+        this.endChargeOrder();
+        this.targetX = null;
+        this.targetY = null;
+        this.finalTargetX = null;
+        this.finalTargetY = null;
+        this.isMoving = false;
+        this.velocity = { x: 0, y: 0 };
+        this.flowField = null;
+        this.desiredHeading = null;
+        this.chargeStandTimer = CHARGE_STAND_TIME;
+    }
+}
+
+// After the run of a charge: go for the nearest enemy he sees and can walk straight
+// to (the one he was set on first), and stand and fight whoever is in reach.
+updateChargeHunt(deltaTime, allEntities) {
+    if (!this.chargeHunt || this.onChargeOrder) return;
+    if (this.isDying || this.isPanicking || this.isRetreating || this.isCrewMember ||
+        this.isKnockedBack) return;
+
+    if (this.stance !== 'offensive') { // Taken off Offensive: stop where he is
+        this.chargeHunt = false;
+        this.haltChargeHunt();
+        return;
+    }
+    if (this.hasEnemyInReach(allEntities)) {
+        this.haltChargeHunt();
+        this.chargeHuntTimer = 0;
+        return;
+    }
+
+    this.chargeHuntTimer -= deltaTime;
+    if (this.chargeHuntTimer > 0) return;
+    this.chargeHuntTimer = 0.5;
+
+    const seen = this.scanForEnemies(allEntities) || [];
+    seen.sort((a, b) => a.distance - b.distance);
+    const reachable = e => this.hasClearPath(e.entity.x, e.entity.y);
+    const ordered = this.hasManualTarget &&
+        seen.find(e => e.entity === this.lockedTarget && reachable(e));
+    const chosen = ordered || seen.find(reachable);
+    if (!chosen) {
+        // Walks on a while to where he last saw one, then stops
+        this.chargeHuntLost += 0.5;
+        if (this.chargeHuntLost >= 3) this.haltChargeHunt();
+        return;
+    }
+    this.chargeHuntLost = 0;
+    this.closeOn(chosen.entity);
+}
+
+closeOn(enemy) {
+    this.targetX = enemy.x;
+    this.targetY = enemy.y;
+    this.finalTargetX = enemy.x;
+    this.finalTargetY = enemy.y;
+    this.isMoving = true;
+    this.flowField = null;
+    this.turnTowards(enemy);
+}
+
+// === MELEE DURING RELOADS (OFFENSIVE) ===
+// An enemy within RELOAD_MELEE_RANGE is attacked with the blade until the gun is loaded.
+// Movement the player or the AI has ordered always comes first.
+updateReloadMelee(allEntities) {
+    const free = this.stance === 'offensive' && this.isReloading &&
+        this.ranged_range > 0 && this.melee_range > 0 &&
+        !this.isDying && !this.isPanicking && !this.isRetreating && !this.isCrewMember &&
+        !this.isKnockedBack && !this.onChargeOrder && !this.isOnCaptureDuty() &&
+        !this.isHoldingStill() &&
+        (this.reloadMelee || this.aiControlled || this.targetX === null);
+
+    // The man he was set on if he is near, else the nearest he can walk straight to
+    let enemy = null;
+    if (free) {
+        let best = Infinity;
+        const seen = this.scanForEnemies(allEntities) || [];
+        for (const other of allEntities) {
+            if (other.faction === this.faction || other.isDying) continue;
+            // Only one he sees, or has had at his back long enough to notice
+            if (!((this.nearbyEnemies.get(other.id) || 0) >= AWARENESS_DELAY - 1e-6 ||
+                  seen.some(e => e.entity === other))) continue;
+            const distance = Math.hypot(other.x - this.x, other.y - this.y);
+            if (distance > RELOAD_MELEE_RANGE || !this.hasClearPath(other.x, other.y)) continue;
+            const rank = this.hasManualTarget && other === this.lockedTarget ? -1 : distance;
+            if (rank < best) {
+                best = rank;
+                enemy = other;
+            }
+        }
+    }
+
+    if (!enemy) {
+        if (this.reloadMelee) {
+            this.reloadMelee = false;
+            this.haltChargeHunt(); // Back to shooting from where he is
+        }
+        return;
+    }
+
+    this.reloadMelee = true;
+    this.aiControlled = false;
+    if (Math.hypot(enemy.x - this.x, enemy.y - this.y) <= this.melee_range) {
+        this.haltChargeHunt();
+        this.turnTowards(enemy);
+    } else {
+        this.closeOn(enemy);
+    }
+}
+
+haltChargeHunt() {
+    this.targetX = null;
+    this.targetY = null;
+    this.finalTargetX = null;
+    this.finalTargetY = null;
+    this.isMoving = false;
+    this.velocity = { x: 0, y: 0 };
+}
+
+// Keep count of how long each enemy has been close by, in any direction. Walls hide
+// him, water doesn't. Whoever is not found this step starts again from nothing.
+updateAwareness(deltaTime, allEntities) {
+    if (this.isDying || this.isPanicking) {
+        this.nearbyEnemies.clear();
+        return;
+    }
+    const near = new Map();
+    for (const enemy of allEntities) {
+        if (enemy.faction === this.faction || enemy.isDying) continue;
+        const dx = enemy.x - this.x;
+        const dy = enemy.y - this.y;
+        if (dx * dx + dy * dy > AWARENESS_RANGE * AWARENESS_RANGE) continue;
+        if (!this.hasLineOfSightToPosition(enemy.x, enemy.y)) continue;
+        near.set(enemy.id, (this.nearbyEnemies.get(enemy.id) || 0) + deltaTime);
+    }
+    this.nearbyEnemies = near;
+}
+
+// The nearest enemy noticed close by and outside the view, if he is nearer than
+// everyone in view. A rider in retreat, a man on a charge order and a man walking
+// on stance None or Defensive look where they go.
+getPressingEnemy(enemiesInFOV, allEntities) {
+    if (this.nearbyEnemies.size === 0 || this.isRetreating || this.onChargeOrder) return null;
+    if (this.isMoving && this.stance !== 'offensive') return null;
+
+    let nearest = null;
+    let nearestDistance = Infinity;
+    for (const enemy of allEntities) {
+        const time = this.nearbyEnemies.get(enemy.id);
+        // (the margin lets 60 steps of 1/60 s count as a full second)
+        if (time === undefined || time < AWARENESS_DELAY - 1e-6 || enemy.isDying) continue;
+        if (enemiesInFOV && enemiesInFOV.some(e => e.entity === enemy)) continue;
+        const distance = Math.hypot(enemy.x - this.x, enemy.y - this.y);
+        if (distance < nearestDistance) {
+            nearest = enemy;
+            nearestDistance = distance;
+        }
+    }
+    if (nearest && enemiesInFOV && enemiesInFOV.some(e => e.distance <= nearestDistance)) return null;
+    return nearest;
+}
+
+turnTowards(other) {
+    this.targetHeading = Math.atan2(other.y - this.y, other.x - this.x);
+    this.isRotating = true;
 }
 
 // Scan for enemy units in field of view
@@ -2537,7 +3042,7 @@ disperseFromFriendlies(allEntities) {
         }
     }
 
-    if (count > 0) {
+    if (count > 0 && !isPushBlocked(this.x + disperseX, this.y + disperseY)) {
         // Apply small dispersion offset
         this.x += disperseX;
         this.y += disperseY;
@@ -2553,11 +3058,8 @@ startRetreat(allEntities) {
         this.rubberBandDistance = 0;
     }
 
-    // Cancel capture movement
-    if (this.captureMovementActive) {
-        this.captureMovementActive = false;
-        this.captureObjectiveId = null;
-    }
+    // Cancel capture movement (active or pending)
+    this.cancelCaptureMovement();
 
     // Override AI movement
     if (this.aiControlled) {
@@ -2597,11 +3099,8 @@ startHealthRetreat(allEntities) {
         this.rubberBandDistance = 0;
     }
 
-    // Cancel capture movement
-    if (this.captureMovementActive) {
-        this.captureMovementActive = false;
-        this.captureObjectiveId = null;
-    }
+    // Cancel capture movement (active or pending)
+    this.cancelCaptureMovement();
 
     // Override AI movement
     if (this.aiControlled) {
@@ -2689,7 +3188,7 @@ fireNormal(allEntities) {
     // ELEVATION MODIFIER: Adjust accuracy based on height difference
     if (this.lockedTarget) {
         const elevationDiff = this.elevation - this.lockedTarget.elevation; // Positive = shooting downhill
-        const accuracyModifier = 1 + (elevationDiff * 0.015); // Uphill = wider cone, downhill = tighter cone
+        const accuracyModifier = 1 - (elevationDiff * ELEVATION_CONE_PER_METRE); // Uphill = wider cone, downhill = tighter cone
        shotConeAngle *= accuracyModifier;
         
         // Log significant elevation differences
@@ -2814,36 +3313,7 @@ fireNormal(allEntities) {
             }
         }
         
-        // Check if hit was from outside FOV (flanking attack)
-        const dx = this.x - hitEntity.x;
-        const dy = this.y - hitEntity.y;
-        const angleToAttacker = Math.atan2(dy, dx);
-        
-        let angleDiff = angleToAttacker - hitEntity.heading;
-        while (angleDiff > Math.PI) angleDiff -= 2 * Math.PI;
-        while (angleDiff < -Math.PI) angleDiff += 2 * Math.PI;
-        
-        const isFlanking = Math.abs(angleDiff) > hitEntity.viewAngle / 2;
-        
-        // Raise distress on being hit (multiplied if flanked)
-        let distressIncrease = 10;
-        if (isFlanking) {
-            soundwaveManager.createSoundwave(hitEntity.x, hitEntity.y, 0.25); // Louder soundwave for flanking
-            distressIncrease *= 1.5; // Flanking modifier
-            console.log(`Entity ${hitEntity.id} FLANKED by entity ${this.id}! Distress x1.5`);
-        }
-        hitEntity.distress = Math.min(100, hitEntity.distress + distressIncrease);
-        
-        // Rotate hit entity towards attacker (if not dying or panicking)
-        if (!hitEntity.isDying && !hitEntity.isPanicking) {
-            hitEntity.targetHeading = angleToAttacker;
-            hitEntity.isRotating = true;
-            
-            // Clear old target and lock onto attacker
-            hitEntity.lockedTarget = this;
-            hitEntity.targetLockTimer = 0;
-            hitEntity.hasManualTarget = true; // Treat as manual target to override stance
-        }
+        this.applyHitReaction(hitEntity);
     }
     
     // Decrement magazine
@@ -2867,9 +3337,7 @@ fireNormal(allEntities) {
     }
     
     // Reset shooting flag after brief moment (will be used for visual feedback in step 4)
-    setTimeout(() => {
-        this.isShooting = false;
-    }, 100);
+    this.shootingTimer = 0.1;
 
     // Add bullet ray for debug visualization (endX, endY already defined above)
     if (typeof showBulletRays !== 'undefined' && showBulletRays) {
@@ -2900,7 +3368,7 @@ fireBurst(allEntities) {
 
     // Apply modifiers
     if (this.lockedTarget) {
-        shotConeAngle *= (1 + (this.elevation - this.lockedTarget.elevation) * 0.015);
+        shotConeAngle *= (1 - (this.elevation - this.lockedTarget.elevation) * ELEVATION_CONE_PER_METRE);
     }
     if (this.smokeCloudCount > 0) shotConeAngle *= (1 + this.smokeCloudCount * 0.1);
     if (this.accuracyDebuffTimer > 0) shotConeAngle *= (1 + this.accuracyDebuffTimer * 0.1);
@@ -2951,15 +3419,7 @@ fireBurst(allEntities) {
                 hitEntity.updateVisualProperties();
             }
         }
-        const angleToAttacker = Math.atan2(this.y - hitEntity.y, this.x - hitEntity.x);
-        hitEntity.distress = Math.min(100, hitEntity.distress + 10);
-        if (!hitEntity.isDying && !hitEntity.isPanicking) {
-            hitEntity.targetHeading = angleToAttacker;
-            hitEntity.isRotating = true;
-            hitEntity.lockedTarget = this;
-            hitEntity.targetLockTimer = 0;
-            hitEntity.hasManualTarget = true;
-        }
+        this.applyHitReaction(hitEntity);
     }
 
     this.ranged_magazine_current--;
@@ -2992,7 +3452,7 @@ fireBurst(allEntities) {
         this.shootCooldown = this.ranged_cooldown;
     }
 
-    setTimeout(() => { this.isShooting = false; }, 100);
+    this.shootingTimer = 0.1;
 }
 
 fireScatter(allEntities) {
@@ -3002,7 +3462,7 @@ fireScatter(allEntities) {
     const weaponLength = this.equipment.ranged ? this.equipment.ranged.length : 1;
     let shotConeAngle = (2 - weaponLength) * 0.1;
 
-    if (this.lockedTarget) shotConeAngle *= (1 + (this.elevation - this.lockedTarget.elevation) * 0.015);
+    if (this.lockedTarget) shotConeAngle *= (1 - (this.elevation - this.lockedTarget.elevation) * ELEVATION_CONE_PER_METRE);
     if (this.smokeCloudCount > 0) shotConeAngle *= (1 + this.smokeCloudCount * 0.1);
     if (this.accuracyDebuffTimer > 0) shotConeAngle *= (1 + this.accuracyDebuffTimer * 0.1);
     if (this.accuracyBuffTimer > 0) shotConeAngle *= (1 / (1 + this.accuracyBuffTimer * 0.05));
@@ -3065,17 +3525,7 @@ fireScatter(allEntities) {
                 }
             }
 
-            if (i === 0) {
-                const angleToAttacker = Math.atan2(this.y - hitEntity.y, this.x - hitEntity.x);
-                hitEntity.distress = Math.min(100, hitEntity.distress + 10);
-                if (!hitEntity.isDying && !hitEntity.isPanicking) {
-                    hitEntity.targetHeading = angleToAttacker;
-                    hitEntity.isRotating = true;
-                    hitEntity.lockedTarget = this;
-                    hitEntity.targetLockTimer = 0;
-                    hitEntity.hasManualTarget = true;
-                }
-            }
+            if (i === 0) this.applyHitReaction(hitEntity);
         }
 
         if (typeof showBulletRays !== 'undefined' && showBulletRays) {
@@ -3099,7 +3549,36 @@ fireScatter(allEntities) {
     // Create gunshot soundwave (one soundwave for all scatter pellets)
     soundwaveManager.createSoundwave(this.x, this.y, 1);
 
-    setTimeout(() => { this.isShooting = false; }, 100);
+    this.shootingTimer = 0.1;
+}
+
+// What a unit does when this unit's shot hits it (all three fire modes)
+applyHitReaction(hitEntity) {
+    const angleToAttacker = Math.atan2(this.y - hitEntity.y, this.x - hitEntity.x);
+    let angleDiff = angleToAttacker - hitEntity.heading;
+    while (angleDiff > Math.PI) angleDiff -= 2 * Math.PI;
+    while (angleDiff < -Math.PI) angleDiff += 2 * Math.PI;
+
+    // Hit from outside the view cone = flanked
+    let distressIncrease = HIT_DISTRESS;
+    if (Math.abs(angleDiff) > hitEntity.getViewAngle() / 2) {
+        soundwaveManager.createSoundwave(hitEntity.x, hitEntity.y, 0.25); // Louder soundwave for flanking
+        distressIncrease = HIT_DISTRESS_FLANKED;
+        console.log(`Entity ${hitEntity.id} FLANKED by entity ${this.id}!`);
+    }
+    hitEntity.distress = Math.min(100, hitEntity.distress + distressIncrease);
+
+    // Rotate hit entity towards attacker (if not dying or panicking)
+    if (!hitEntity.isDying && !hitEntity.isPanicking) {
+        hitEntity.targetHeading = angleToAttacker;
+        hitEntity.isRotating = true;
+
+        // Clear old target and lock onto attacker
+        hitEntity.lockedTarget = this;
+        hitEntity.targetLockTimer = 0;
+        hitEntity.hasManualTarget = true; // Treat as manual target to override stance
+        hitEntity.lockFromHit = this;     // ...but remember it came from being hit
+    }
 }
 
 raycastForHit(startX, startY, endX, endY, allEntities, extraThickness = 0) {
@@ -3240,6 +3719,12 @@ getViewAngle() {
 }
 
 moveTo(x, y) {
+    // Any new movement order ends a charge and lets a man leave his melee
+    this.endChargeOrder();
+    this.chargeStandTimer = 0;
+    this.chargeHunt = false;
+    this.reloadMelee = false;
+
     // Cancel rubber band on external movement order
     if (this.rubberBandActive) {
         this.rubberBandActive = false;
@@ -3247,11 +3732,8 @@ moveTo(x, y) {
         this.updateVisualProperties();
     }
 
-    // Cancel capture movement on external movement order
-    if (this.captureMovementActive) {
-        this.captureMovementActive = false;
-        this.captureObjectiveId = null;
-    }
+    // Cancel capture movement (active or pending) on external movement order
+    this.cancelCaptureMovement();
 
     this.targetX = x;
     this.targetY = y;
@@ -3263,6 +3745,7 @@ moveTo(x, y) {
         console.log(`Entity ${this.id} received move order - clearing manual target`);
         this.hasManualTarget = false;
     }
+    this.lockFromHit = null;
 
     // Clear locked target and reset timer on move order (for 'none' stance)
     if (this.stance === 'none') {
@@ -3879,13 +4362,14 @@ propagateDistress(deadEntity) {
         );
     }
 
-    moveSelectedEntities(x, y) {
+    // With units given, only those move and a selected cannon stays where it is
+    moveSelectedEntities(x, y, units = null) {
     // Filter out crew members - they cannot receive movement orders
-    const movableEntities = this.selectedEntities.filter(e => !e.isCrewMember);
+    const movableEntities = units || this.selectedEntities.filter(e => !e.isCrewMember);
 
     // Check if cannon is selected and can move
     let selectedCannon = null;
-    if (typeof cannonManager !== 'undefined') { //ASK CLAUDE
+    if (!units && typeof cannonManager !== 'undefined') { //ASK CLAUDE
         selectedCannon = cannonManager.getSelectedCannon();
         if (selectedCannon && (selectedCannon.faction === 'none' || selectedCannon.crewIds.length === 0)) {
             selectedCannon = null; // Can't move: no faction or no crew
@@ -3897,7 +4381,7 @@ propagateDistress(deadEntity) {
 
     // Check if we're using a formation
     if (this.formationPreview.active && this.formationPreview.formation) {
-        this.moveEntitiesInFormation(x, y);
+        this.moveEntitiesInFormation(x, y, units);
         return;
     }
 
@@ -3970,17 +4454,17 @@ propagateDistress(deadEntity) {
     }
 }
 
-moveEntitiesInFormation(centerX, centerY) {
+moveEntitiesInFormation(centerX, centerY, units = null) {
     const formation = this.formationPreview.formation;
     const rotation = this.formationPreview.rotation;
     const scale = this.formationPreview.scale;
 
     // Filter out crew members - they cannot participate in formations
-    const movableEntities = this.selectedEntities.filter(e => !e.isCrewMember);
+    const movableEntities = units || this.selectedEntities.filter(e => !e.isCrewMember);
 
     // Check if cannon is selected and can move
     let selectedCannon = null; //ASK CLAUDE
-    if (typeof cannonManager !== 'undefined') {
+    if (!units && typeof cannonManager !== 'undefined') {
         selectedCannon = cannonManager.getSelectedCannon();
         if (selectedCannon && (selectedCannon.faction === 'none' || selectedCannon.crewIds.length === 0)) {
             selectedCannon = null;
@@ -4015,7 +4499,7 @@ moveEntitiesInFormation(centerX, centerY) {
     // END OF NEW BLOCK
     
     // Get unit positions within the formation
-    const positions = this.calculateFormationPositions(formation);
+    const positions = this.calculateFormationPositions(formation, units ? units.length : undefined);
 
     // Assign each unit to a position (using movableEntities, not selectedEntities)
     for (let i = 0; i < movableEntities.length && i < positions.length; i++) {
@@ -4056,6 +4540,50 @@ moveEntitiesInFormation(centerX, centerY) {
         selectedCannon.setFlowField(flowField);
         selectedCannon.moveTo(centerX, centerY);
     }
+}
+
+// Double right-click: the selected blue troops with a sword or lance charge to the spot
+chargeSelectedEntities(x, y) {
+    const chargers = this.selectedEntities.filter(e => e.faction === 'blue' &&
+        e.melee_range > 0 && !e.isCrewMember && !e.isDying && !e.isPanicking);
+    if (chargers.length === 0 || isPushBlocked(x, y)) return;
+    if (this.formationPreview.active && !this.formationPreview.isValid) return;
+
+    this.moveSelectedEntities(x, y, chargers);
+    for (const entity of chargers) {
+        if (entity.isMoving) entity.startChargeOrder();
+    }
+
+    // Not every man shouts, or the words would pile up unreadably
+    const shouting = [];
+    for (const entity of chargers) {
+        const crowded = shouting.some(o =>
+            Math.abs(o.x - entity.x) <= 50 && Math.abs(o.y - entity.y) <= 16);
+        entity.chargeShoutTimer = crowded ? 0 : CHARGE_SHOUT_TIME;
+        if (!crowded) shouting.push(entity);
+    }
+}
+
+// "Hooray!" rises over the men who shout and fades out. Draws only.
+drawChargeShouts(ctx, camera) {
+    ctx.save();
+    ctx.font = 'bold 11px Arial';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.8)';
+    ctx.fillStyle = 'white';
+    for (const entity of this.entities) {
+        if (entity.chargeShoutTimer <= 0 || entity.isDying) continue;
+        const left = entity.chargeShoutTimer / CHARGE_SHOUT_TIME; // 1 down to 0
+        const x = entity.x - camera.x;
+        const y = entity.y - camera.y - 8 - 15 * (1 - left);
+        ctx.globalAlpha = Math.min(1, 2 * left);
+        ctx.strokeText('Hooray!', x, y);
+        ctx.fillText('Hooray!', x, y);
+    }
+    ctx.restore();
 }
 
 calculateFacingAngle(position, formation, formationRotation) {
@@ -4214,6 +4742,26 @@ pointToLineSegmentDistance(point, lineStart, lineEnd) {
         const entities = group.getEntities(this);
         console.log(`Group has ${entities.length} entities`);
         this.selectEntities(entities, false);
+    }
+
+    // Move some men of a group into a new one. They leave the old group first,
+    // because the Group constructor sets their groupId.
+    splitGroup(group, men) {
+        const ids = new Set(men.map(m => m.id));
+        group.entityIds = group.entityIds.filter(id => !ids.has(id));
+        const split = new Group(`${group.name} flank`, men);
+        this.groups.push(split);
+        if (typeof updateGroupTabs === 'function') updateGroupTabs();
+        return split;
+    }
+
+    // Move all men of `from` into `into` and remove the empty group
+    mergeGroups(from, into) {
+        for (const man of from.getEntities(this)) into.addEntity(man);
+        from.entityIds = [];
+        this.groups = this.groups.filter(g => g !== from);
+        aiGroupManager.unregisterGroup(from.id);
+        if (typeof updateGroupTabs === 'function') updateGroupTabs();
     }
 
     createCannonCrewGroup(cannon) {
@@ -4516,8 +5064,7 @@ isFormationPlacementValid() {
     return true; // All positions are valid
 }
     
-calculateFormationPositions(formation) {
-    const numUnits = this.selectedEntities.length;
+calculateFormationPositions(formation, numUnits = this.selectedEntities.length) {
     const positions = [];
     
     if (numUnits === 0 || !formation.corners || formation.corners.length < 3) {
